@@ -22,7 +22,7 @@ use gate::GatedMakeWriter;
 use paths::{FILE_PREFIX, FILE_SUFFIX};
 
 pub use cleanup::{cleanup_old_logs, RETAIN_DAYS};
-pub use gate::set_enabled;
+pub use gate::{is_enabled, set_enabled};
 pub use paths::log_dir;
 
 /// Initialize the terminal + file logging layers. Returns the appender's

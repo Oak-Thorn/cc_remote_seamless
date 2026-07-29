@@ -47,7 +47,8 @@ onMounted(async () => {
   configContent.value = await invoke<string>("read_config_file").catch(() => "");
   const rawLogDir = await invoke<string>("get_log_dir").catch(() => "~/.cc-remote/logs");
   logDir.value = home && rawLogDir.startsWith(home) ? "~" + rawLogDir.slice(home.length) : rawLogDir;
-  settings.syncLogToFile();
+  await settings.loadLogToFile();
+  await settings.loadPreventSleep();
   await settings.loadAvailableSounds();
   await reloadIcons();
   appVersion.value = await getVersion().catch(() => "");
@@ -226,6 +227,18 @@ async function reloadSounds() {
             </label>
           </div>
           <p class="log-hint">When enabled, tool permission requests from the Agent are approved automatically and sent back without a prompt. This bypasses all tool confirmations (including file writes and command execution) — use with caution.</p>
+          <div class="log-toggle-row">
+            <span class="log-toggle-label">Keep the Mac awake</span>
+            <label class="toggle">
+              <input
+                type="checkbox"
+                :checked="settings.preventSleep"
+                @change="settings.setPreventSleep(($event.target as HTMLInputElement).checked)"
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <p class="log-hint">Prevents idle sleep so messages sent from IM always reach this machine. Feishu pushes events over a live connection and does not resend them, so anything that arrives while the Mac is asleep is lost. The display still sleeps normally, and closing the lid or sleeping manually still works. Increases power draw on battery.</p>
         </div>
         <!-- Config File -->
         <div v-else-if="activeTab === 'imconfig'" class="panel">

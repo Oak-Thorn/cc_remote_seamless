@@ -7,6 +7,7 @@ pub mod window;
 pub mod config;
 pub mod logging;
 pub mod auto_approve;
+pub mod power;
 mod commands;
 
 use agent::claude_code::ClaudeCodeConnector;
@@ -28,8 +29,11 @@ pub fn run() {
     let log_dir = logging::log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     // Hold the appender guard for the whole app lifetime; it flushes buffered
-    // file logs on drop when run() returns at shutdown.
-    let _log_guard = logging::init(false, log_dir);
+    // file logs on drop when run() returns at shutdown. Honour the persisted
+    // preference from the very first line: a log that only starts recording once
+    // the settings window has been opened cannot explain anything that happened
+    // before that.
+    let _log_guard = logging::init(config::log_to_file(), log_dir);
     logging::cleanup_old_logs(logging::RETAIN_DAYS);
 
     std::panic::set_hook(Box::new(|info| {
@@ -41,6 +45,10 @@ pub fn run() {
 
     let app_config = config::load();
     let hook_port = app_config.hook_port();
+
+    // Hold the assertion from startup, before any window exists: a pushed IM
+    // event that arrives while the Mac is asleep is dropped, not replayed.
+    power::set_enabled(config::prevent_sleep());
 
     install_pi_extension();
     install_claude_hooks(hook_port);
@@ -89,11 +97,11 @@ pub fn run() {
                 match platform_cfg {
                     PlatformConfig::Feishu { app_id, app_secret, .. } => {
                         tracing::info!("Registering Feishu platform '{}', sidecar={}", platform_id, sidecar_path);
-                        let feishu: Arc<dyn IMPlatform> = Arc::new(
+                        let feishu = Arc::new(
                             FeishuPlatform::new(platform_id, app_id, app_secret, &sidecar_path)
                         );
                         feishu.subscribe(im_tx.clone());
-                        engine.register_platform(feishu.clone());
+                        engine.register_platform(feishu.clone() as Arc<dyn IMPlatform>);
                         let feishu_connect = feishu.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Err(e) = feishu_connect.connect().await {
@@ -101,6 +109,9 @@ pub fn run() {
                             } else {
                                 tracing::info!("Feishu platform '{}' connected", feishu_connect.id());
                             }
+                            // Poll inbound health from here on: a dead websocket
+                            // is invisible to sends, which use a separate path.
+                            feishu_connect.spawn_watchdog();
                         });
                     }
                     PlatformConfig::Telegram { bot_token, .. } => {
@@ -456,8 +467,11 @@ pub fn run() {
             commands::get_config_path,
             commands::get_log_dir,
             commands::open_log_dir,
+            commands::get_log_to_file,
             commands::set_log_to_file,
             commands::set_auto_approve,
+            commands::get_prevent_sleep,
+            commands::set_prevent_sleep,
             commands::get_home_dir,
             commands::open_config_dir,
             commands::read_config_file,

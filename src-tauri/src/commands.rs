@@ -230,16 +230,41 @@ pub async fn open_log_dir() -> Result<(), String> {
     Ok(())
 }
 
+/// Read the effective log-to-file state, so the UI reflects what the backend is
+/// actually doing rather than a separate localStorage copy.
+#[tauri::command]
+pub async fn get_log_to_file() -> Result<bool, String> {
+    Ok(crate::logging::is_enabled())
+}
+
 #[tauri::command]
 pub async fn set_log_to_file(enabled: bool) -> Result<(), String> {
+    // Log before applying: on the way to disabled, this line is the last thing
+    // the file will record, which is exactly what makes a later gap explainable.
+    tracing::info!("Log to file set to {}", enabled);
     crate::logging::set_enabled(enabled);
-    Ok(())
+    crate::config::set_log_to_file(enabled)
 }
 
 #[tauri::command]
 pub async fn set_auto_approve(enabled: bool) -> Result<(), String> {
     crate::auto_approve::set_enabled(enabled);
     tracing::info!("Auto-approve permissions set to {}", enabled);
+    Ok(())
+}
+
+/// Read the persisted prevent-sleep preference, so the UI reflects what the
+/// backend is actually doing rather than a separate localStorage copy.
+#[tauri::command]
+pub async fn get_prevent_sleep() -> Result<bool, String> {
+    Ok(crate::power::is_enabled())
+}
+
+#[tauri::command]
+pub async fn set_prevent_sleep(enabled: bool) -> Result<(), String> {
+    crate::power::set_enabled(enabled);
+    crate::config::set_prevent_sleep(enabled)?;
+    tracing::info!("Prevent sleep set to {}", enabled);
     Ok(())
 }
 

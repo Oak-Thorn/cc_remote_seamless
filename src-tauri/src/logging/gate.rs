@@ -14,7 +14,8 @@ pub fn set_enabled(enabled: bool) {
     LOG_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-fn is_enabled() -> bool {
+/// Whether the file layer is currently persisting logs.
+pub fn is_enabled() -> bool {
     LOG_ENABLED.load(Ordering::Relaxed)
 }
 

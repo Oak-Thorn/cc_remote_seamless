@@ -50,9 +50,11 @@ describe("useSettingsStore", () => {
       expect(store.soundsLoaded).toBe(false);
     });
 
-    it("has logToFile default false", () => {
+    it("has logToFile default true", () => {
+      // The log is the only evidence when something fails remotely, and it is
+      // worthless if it was not being written; the backend defaults it on too.
       const store = useSettingsStore();
-      expect(store.logToFile).toBe(false);
+      expect(store.logToFile).toBe(true);
     });
 
     it("has autoApprove default false", () => {
@@ -61,26 +63,50 @@ describe("useSettingsStore", () => {
     });
   });
 
-  describe("setLogToFile", () => {
-    it("updates the ref and persists to localStorage", () => {
+  describe("logToFile", () => {
+    it("loads the value from the backend rather than localStorage", async () => {
+      // Arrange — a stale localStorage value must not win over config.toml,
+      // which the backend reads at startup and acts on before any window exists.
+      localStorage.setItem("logToFile", "true");
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockResolvedValueOnce(false);
       const store = useSettingsStore();
-      store.setLogToFile(true);
-      expect(store.logToFile).toBe(true);
-      expect(localStorage.getItem("logToFile")).toBe("true");
+
+      // Act
+      await store.loadLogToFile();
+
+      // Assert
+      expect(invoke).toHaveBeenCalledWith("get_log_to_file");
+      expect(store.logToFile).toBe(false);
     });
 
-    it("invokes backend with enabled flag", () => {
+    it("invokes the backend when toggled", () => {
       const store = useSettingsStore();
       vi.mocked(invoke).mockClear();
-      store.setLogToFile(true);
-      expect(invoke).toHaveBeenCalledWith("set_log_to_file", { enabled: true });
+      store.setLogToFile(false);
+      expect(store.logToFile).toBe(false);
+      expect(invoke).toHaveBeenCalledWith("set_log_to_file", { enabled: false });
     });
 
-    it("restores logToFile from localStorage on new store creation", () => {
-      localStorage.setItem("logToFile", "true");
-      setActivePinia(createPinia());
+    it("reverts the toggle when the backend rejects the change", async () => {
+      // Arrange — claiming logs are on while nothing is written is the exact
+      // failure mode that made the 2026-07-28 incident hard to diagnose.
       const store = useSettingsStore();
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("config read-only"));
+
+      // Act
+      await store.setLogToFile(false);
+
+      // Assert
       expect(store.logToFile).toBe(true);
+    });
+
+    it("does not write to localStorage", async () => {
+      // The backend owns this now; a second copy could only ever disagree.
+      const store = useSettingsStore();
+      await store.setLogToFile(false);
+      expect(localStorage.getItem("logToFile")).toBeNull();
     });
   });
 
@@ -113,6 +139,53 @@ describe("useSettingsStore", () => {
       setActivePinia(createPinia());
       const store = useSettingsStore();
       expect(store.autoApprove).toBe(true);
+    });
+  });
+
+  describe("preventSleep", () => {
+    it("defaults to true before the backend answers", () => {
+      // The machine must stay reachable unless the user opts out; a default of
+      // false would silently reintroduce the dropped-message failure.
+      const store = useSettingsStore();
+      expect(store.preventSleep).toBe(true);
+    });
+
+    it("loads the value from the backend rather than localStorage", async () => {
+      // Arrange — a stale localStorage value must not win over the backend,
+      // which is the source of truth (it persists to config.toml).
+      localStorage.setItem("preventSleep", "true");
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockResolvedValueOnce(false);
+      const store = useSettingsStore();
+
+      // Act
+      await store.loadPreventSleep();
+
+      // Assert
+      expect(invoke).toHaveBeenCalledWith("get_prevent_sleep");
+      expect(store.preventSleep).toBe(false);
+    });
+
+    it("invokes the backend when toggled", () => {
+      const store = useSettingsStore();
+      vi.mocked(invoke).mockClear();
+      store.setPreventSleep(false);
+      expect(store.preventSleep).toBe(false);
+      expect(invoke).toHaveBeenCalledWith("set_prevent_sleep", { enabled: false });
+    });
+
+    it("reverts the toggle when the backend rejects the change", async () => {
+      // Arrange — if the assertion cannot be persisted, the UI must not claim it
+      // was: the user would think the Mac stays awake when it does not.
+      const store = useSettingsStore();
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("config read-only"));
+
+      // Act
+      await store.setPreventSleep(false);
+
+      // Assert
+      expect(store.preventSleep).toBe(true);
     });
   });
 

@@ -3,6 +3,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
+mod settings;
+
+use settings::{read_flag, write_flag};
+
+/// Default for `general.prevent_sleep`: on. The app exists to be reachable
+/// remotely, and a sleeping Mac silently drops pushed IM events.
+pub const DEFAULT_PREVENT_SLEEP: bool = true;
+
+/// Default for `general.log_to_file`: on. When something goes wrong remotely the
+/// log is the only evidence, and it is worthless if it was not being written.
+pub const DEFAULT_LOG_TO_FILE: bool = true;
+
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct AppConfig {
     pub general: Option<GeneralConfig>,
@@ -94,6 +106,38 @@ impl AppConfig {
 
 fn config_path() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|d| d.home_dir().join(".cc-remote").join("config.toml"))
+}
+
+/// Whether to hold the prevent-sleep assertion, per the persisted config.
+pub fn prevent_sleep() -> bool {
+    read_persisted("prevent_sleep", DEFAULT_PREVENT_SLEEP)
+}
+
+/// Persist the prevent-sleep preference.
+pub fn set_prevent_sleep(enabled: bool) -> Result<(), String> {
+    write_persisted("prevent_sleep", enabled)
+}
+
+/// Whether to persist logs to `~/.cc-remote/logs`, per the persisted config.
+pub fn log_to_file() -> bool {
+    read_persisted("log_to_file", DEFAULT_LOG_TO_FILE)
+}
+
+/// Persist the log-to-file preference.
+pub fn set_log_to_file(enabled: bool) -> Result<(), String> {
+    write_persisted("log_to_file", enabled)
+}
+
+fn read_persisted(key: &str, default: bool) -> bool {
+    match config_path() {
+        Some(p) => read_flag(&p, key, default),
+        None => default,
+    }
+}
+
+fn write_persisted(key: &str, enabled: bool) -> Result<(), String> {
+    let path = config_path().ok_or("cannot determine home directory")?;
+    write_flag(&path, key, enabled)
 }
 
 pub fn config_path_string() -> String {

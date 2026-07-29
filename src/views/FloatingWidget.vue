@@ -96,11 +96,10 @@ onMounted(async () => {
   msgStore.loadAll();
   invoke("set_sound_preference", { kind: "idle", name: settingsStore.idleSound }).catch(() => {});
   invoke("set_sound_preference", { kind: "permission", name: settingsStore.permissionSound }).catch(() => {});
-  // Backend logging starts disabled every launch (logging::init(false)); the
-  // persisted toggle lives only in localStorage, so push it to the backend on
-  // startup — otherwise "log to file" reads as on in Settings but never saves
-  // until the user happens to open the Settings window.
-  settingsStore.syncLogToFile();
+  // Logging no longer needs pushing: the backend reads log_to_file from
+  // config.toml in run(), before any window exists. Just pull the value so the
+  // Settings toggle shows what the backend is actually doing.
+  settingsStore.loadLogToFile();
   // Same rationale as logging: the auto-approve toggle is persisted only in
   // localStorage and the backend flag defaults to off each launch, so push the
   // stored value on startup — otherwise it wouldn't take effect until Settings

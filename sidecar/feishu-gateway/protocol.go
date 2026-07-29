@@ -24,6 +24,18 @@ type Event struct {
 	MessageID string `json:"message_id,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	Message   string `json:"message,omitempty"`
+	// WSConnected is a pointer so `false` reaches the host instead of being
+	// elided by omitempty — a dead websocket must not look like a missing field.
+	WSConnected *bool `json:"ws_connected,omitempty"`
+}
+
+// heartbeatEvent reports the current inbound-websocket liveness. The host uses
+// it to decide whether the sidecar still needs respawning: outbound sends go
+// over a separate HTTP path and keep succeeding even when inbound is dead, so
+// process liveness alone proves nothing.
+func heartbeatEvent(s *connState) Event {
+	connected := s.isConnected()
+	return Event{Type: "heartbeat", WSConnected: &connected}
 }
 
 func encodeEvent(e Event) string {
