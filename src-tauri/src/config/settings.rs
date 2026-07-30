@@ -48,6 +48,53 @@ pub fn write_flag(path: &Path, key: &str, enabled: bool) -> Result<(), String> {
     atomic_write(path, doc.to_string().as_bytes())
 }
 
+/// Read an integer under `[general]`, clamped into `min..=max`. Falls back to
+/// `default` when the file, the section, or the key is absent, malformed, or not
+/// an integer — a hand-edited config must never be able to disable a timeout.
+pub fn read_int(path: &Path, key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return default.clamp(min, max);
+    };
+    let Ok(doc) = content.parse::<toml_edit::Document>() else {
+        warn!("Config at {:?} is not valid TOML; using defaults", path);
+        return default.clamp(min, max);
+    };
+    let raw = doc
+        .get("general")
+        .and_then(|g| g.get(key))
+        .and_then(|v| v.as_integer());
+    match raw {
+        Some(n) if n >= 0 => (n as u64).clamp(min, max),
+        Some(n) => {
+            warn!("Config {} is negative ({}), using default", key, n);
+            default.clamp(min, max)
+        }
+        None => default.clamp(min, max),
+    }
+}
+
+/// Set an integer under `[general]`, leaving every other key in the file — the
+/// neighbouring flags and platform secrets included — untouched.
+pub fn write_int(path: &Path, key: &str, value: u64) -> Result<(), String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        // A missing config is fine — start an empty document rather than failing.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read config: {}", e)),
+    };
+
+    let mut doc = content
+        .parse::<toml_edit::Document>()
+        .map_err(|e| format!("parse config: {}", e))?;
+
+    if !doc.contains_key("general") {
+        doc["general"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    doc["general"][key] = toml_edit::value(value as i64);
+
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
 /// Write via a sibling temp file + rename, so readers see either the old file or
 /// the new one — never a half-written config that would drop the app's secrets.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -212,5 +259,87 @@ chat_id = "oc_abc"
         // Act / Assert
         assert!(read_flag(&path, "log_to_file", true));
         assert!(!read_flag(&path, "log_to_file", false));
+    }
+
+    #[test]
+    fn int_round_trips() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, EXISTING);
+
+        // Act
+        write_int(&path, "clarify_timeout_secs", 120).unwrap();
+
+        // Assert
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 120);
+    }
+
+    #[test]
+    fn int_defaults_when_the_key_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, EXISTING);
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 590);
+    }
+
+    #[test]
+    fn int_defaults_when_the_file_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 590);
+    }
+
+    #[test]
+    fn int_above_the_maximum_is_clamped() {
+        // 590 的上限来自 CC hook 的 timeout=600；读出更大的值只会让我们白等
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, "[general]\nclarify_timeout_secs = 99999\n");
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 590);
+    }
+
+    #[test]
+    fn int_below_the_minimum_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, "[general]\nclarify_timeout_secs = 1\n");
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 30);
+    }
+
+    #[test]
+    fn a_non_integer_value_falls_back_to_the_default() {
+        // 手改过的配置里这里可能是字符串
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, "[general]\nclarify_timeout_secs = \"ten minutes\"\n");
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 590);
+    }
+
+    #[test]
+    fn writing_an_int_preserves_secrets_comments_and_flags() {
+        // 与 bool 版同一理由：整个 toml_edit 的存在就是为了不丢注释和密钥
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, EXISTING);
+        write_flag(&path, "log_to_file", true).unwrap();
+
+        write_int(&path, "clarify_timeout_secs", 300).unwrap();
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("hook_port = 23399"), "lost hook_port:\n{}", after);
+        assert!(after.contains("# Keep this comment."), "lost comment:\n{}", after);
+        assert!(after.contains(r#"app_secret = "s3cret""#), "lost secret:\n{}", after);
+        assert!(read_flag(&path, "log_to_file", false), "log_to_file was clobbered");
+    }
+
+    #[test]
+    fn int_creates_the_file_and_the_general_table_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_int(&path, "clarify_timeout_secs", 60).unwrap();
+        assert_eq!(read_int(&path, "clarify_timeout_secs", 590, 30, 590), 60);
+    }
+
+    #[test]
+    fn int_refuses_to_write_over_a_malformed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, "this is not = = toml");
+        assert!(write_int(&path, "clarify_timeout_secs", 60).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this is not = = toml");
     }
 }

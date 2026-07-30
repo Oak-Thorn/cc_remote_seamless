@@ -352,12 +352,16 @@ impl AgentConnector for ClaudeCodeConnector {
 
     async fn discover_sessions(&self) -> Vec<SessionInfo> {
         let sessions = self.sessions.read().unwrap();
-        let result: Vec<SessionInfo> = sessions.values().map(|conn| SessionInfo {
+        let mut result: Vec<SessionInfo> = sessions.values().map(|conn| SessionInfo {
             id: conn.session_id.clone(),
             agent: "claude-code".to_string(),
             state: conn.state.clone(),
             working_dir: conn.working_dir.clone(),
+            index: crate::agent::index::index_for(&conn.session_id),
         }).collect();
+        // HashMap iteration order varies per call; callers (and the user's last
+        // `/list`) need a stable order, so sort by the user-facing number.
+        result.sort_unstable_by_key(|s| s.index);
         tracing::debug!("discover_sessions() returning {} sessions: {:?}", result.len(), result.iter().map(|s| &s.id).collect::<Vec<_>>());
         result
     }
@@ -631,5 +635,53 @@ mod tests {
             }
             _ => panic!("wrong event"),
         }
+    }
+
+    #[test]
+    fn discovered_sessions_carry_a_stable_index() {
+        let connector = ClaudeCodeConnector::new("/tmp");
+        connector.handle_hook_event(HookEvent::PromptSubmit {
+            session_id: "idx-s1".into(),
+            prompt: None,
+            cwd: None,
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let first = rt.block_on(connector.discover_sessions());
+        let second = rt.block_on(connector.discover_sessions());
+
+        assert_eq!(first[0].index, second[0].index, "index must not change between calls");
+        assert!(first[0].index >= 1, "indices are 1-based");
+    }
+
+    #[test]
+    fn discovered_sessions_are_sorted_by_index() {
+        // HashMap 遍历顺序每次都可能不同；用户手上的 /list 必须稳定。
+        // 序号必须先分配好：留给 discover_sessions 在遍历中现场分配的话，序号天然
+        // 跟遍历顺序一致，删掉排序也照样升序，等于测不到排序。
+        let ids = ["sort-f", "sort-c", "sort-a", "sort-e", "sort-b", "sort-d"];
+        for id in ids {
+            crate::agent::index::index_for(id);
+        }
+
+        let connector = ClaudeCodeConnector::new("/tmp");
+        for id in ids {
+            connector.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: id.into(),
+                prompt: None,
+                cwd: None,
+            });
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        // index_for 按调用顺序递增，所以 ids 本身就是期望的序号升序。
+        let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            got, ids,
+            "discover_sessions must return index-ascending; indices were {:?}",
+            sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
+        );
     }
 }

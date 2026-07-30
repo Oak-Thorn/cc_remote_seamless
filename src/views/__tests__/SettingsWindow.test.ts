@@ -16,16 +16,23 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn((cmd: string) => {
+  invoke: vi.fn((cmd: string, args?: any) => {
     if (cmd === "list_available_sounds") return Promise.resolve(mockSounds);
     if (cmd === "get_config_path") return Promise.resolve("/fake/config.toml");
     if (cmd === "read_config_file") return Promise.resolve("");
+    if (cmd === "get_clarify_timeout") return Promise.resolve(590);
+    // 后端会把越界值钳进 30–590 再回传，mock 必须照做，否则测不出"显示值与
+    // 实际生效值不一致"这类问题。
+    if (cmd === "set_clarify_timeout") {
+      return Promise.resolve(Math.min(590, Math.max(30, args?.secs ?? 590)));
+    }
     return Promise.resolve("");
   }),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn().mockResolvedValue(undefined),
+  listen: vi.fn().mockResolvedValue(() => {}),
 }));
 
 describe("SettingsWindow — Sound Tab", () => {
@@ -150,5 +157,76 @@ describe("SettingsWindow — Sound Tab", () => {
     const popChip = idleChips.find((c) => c.text().trim() === "Pop");
     await popChip!.trigger("click");
     expect(invoke).toHaveBeenCalledWith("play_sound", { name: "Pop" });
+  });
+});
+
+describe("SettingsWindow — Function Tab", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    localStorage.clear();
+  });
+
+  function mountComponent() {
+    return mount(SettingsWindow, {
+      global: { stubs: { FloatingIconView: true } },
+    });
+  }
+
+  async function openFunctionTab() {
+    const wrapper = mountComponent();
+    const nav = wrapper.findAll(".nav-item").find((n) => n.text().trim() === "Function");
+    expect(nav).toBeTruthy();
+    await nav!.trigger("click");
+    return wrapper;
+  }
+
+  it("renders the clarify timeout input with the backend's range", async () => {
+    const wrapper = await openFunctionTab();
+    const input = wrapper.find('input[data-test="clarify-timeout"]');
+    expect(input.exists()).toBe(true);
+    expect(input.attributes("type")).toBe("number");
+    expect(input.attributes("min")).toBe("30");
+    expect(input.attributes("max")).toBe("590");
+  });
+
+  it("shows the current timeout value", async () => {
+    const wrapper = await openFunctionTab();
+    const input = wrapper.find('input[data-test="clarify-timeout"]');
+    expect((input.element as HTMLInputElement).value).toBe("590");
+  });
+
+  it("pushes the edited value to the backend on change", async () => {
+    const wrapper = await openFunctionTab();
+    vi.mocked(invoke).mockClear();
+    const input = wrapper.find('input[data-test="clarify-timeout"]');
+    await input.setValue("120");
+    await input.trigger("change");
+    expect(invoke).toHaveBeenCalledWith("set_clarify_timeout", { secs: 120 });
+  });
+
+  it("shows the clamped value even when it equals what the store already held", async () => {
+    // 后端把 9999 钳到 590，而 store 本来就是 590 —— Vue 没有变化可 patch，
+    // 输入框会一直显示 9999，用户读到的等待时间比实际生效的更长。
+    const wrapper = await openFunctionTab();
+    // 先让 onMounted 的异步加载全部落定，避免它带来的重渲染顺手把输入框刷回去，
+    // 掩盖这里要验证的问题。
+    await new Promise((r) => setTimeout(r, 20));
+    await wrapper.vm.$nextTick();
+
+    const input = wrapper.find('input[data-test="clarify-timeout"]');
+    await input.setValue("9999");
+    await input.trigger("change");
+    await new Promise((r) => setTimeout(r, 20));
+    await wrapper.vm.$nextTick();
+
+    expect((input.element as HTMLInputElement).value).toBe("590");
+  });
+
+  it("warns that a timeout auto-approves the request", async () => {
+    // 超时等同延迟生效的 auto-approve，文案必须写明会执行命令和写文件
+    const wrapper = await openFunctionTab();
+    const text = wrapper.text();
+    expect(text).toContain("默认放行");
+    expect(text).toContain("命令执行");
   });
 });

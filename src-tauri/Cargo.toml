@@ -26,6 +26,8 @@ toml_edit = "0.20"
 
 [dev-dependencies]
 tempfile = "3"
+# `start_paused` lets a test elapse the 30–590s clarify wait without sleeping.
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

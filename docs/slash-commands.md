@@ -10,7 +10,7 @@ When a user sends a message starting with `/` from an IM platform (Feishu or Tel
 |---|---|---|
 | `/status` | Show current bound session state | `/status` |
 | `/list` | List all active sessions | `/list` |
-| `/switch <id>` | Switch to a different session (prefix match) | `/switch abc123` |
+| `/switch <序号\|id>` | Switch to a different session (序号见 `/list`，或 id 前缀匹配) | `/switch 2` / `/switch abc123` |
 | `/change [agent]` | Switch agent type (no args = list available) | `/change pi` |
 | `/mute` | Suppress agent→IM message forwarding | `/mute` |
 | `/unmute` | Resume agent→IM message forwarding | `/unmute` |

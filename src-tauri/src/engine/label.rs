@@ -24,6 +24,15 @@ pub fn window_label(session_id: &str, working_dir: Option<&str>) -> String {
     }
 }
 
+/// Same as [`window_label`], prefixed with the session's stable number so an IM
+/// user can read the number and type `/switch <n>` without copying a hex id.
+///
+/// Format: `#<index> <project> · #<shortid>`, or `#<index> #<shortid>` when the
+/// working dir is unknown.
+pub fn indexed_label(index: u32, session_id: &str, working_dir: Option<&str>) -> String {
+    format!("#{} {}", index, window_label(session_id, working_dir))
+}
+
 /// Last path segment of the working dir, ignoring a trailing slash.
 /// Returns `None` when the dir is absent or yields no usable segment.
 fn project_name(working_dir: Option<&str>) -> Option<String> {
@@ -78,5 +87,30 @@ mod tests {
         // Defensive: session ids are ascii hex in practice, but never panic.
         let label = window_label("日本語セッション", None);
         assert_eq!(label, "#日本語セッシ");
+    }
+
+    #[test]
+    fn indexed_label_prefixes_the_number() {
+        let label = indexed_label(2, "a3f2c1d9e0", Some("/Volumes/green/project/cc_remote_seamless"));
+        assert_eq!(label, "#2 cc_remote_seamless · #a3f2c1");
+    }
+
+    #[test]
+    fn indexed_label_without_working_dir_keeps_the_number() {
+        let label = indexed_label(7, "a3f2c1d9e0", None);
+        assert_eq!(label, "#7 #a3f2c1");
+    }
+
+    #[test]
+    fn indexed_label_empty_working_dir_falls_back_to_short_id() {
+        let label = indexed_label(1, "a3f2c1d9e0", Some(""));
+        assert_eq!(label, "#1 #a3f2c1");
+    }
+
+    #[test]
+    fn indexed_label_is_char_safe_for_multibyte_ids() {
+        // 防御性：真实 session id 是 ascii hex，但绝不能 panic
+        let label = indexed_label(12, "日本語セッション", None);
+        assert_eq!(label, "#12 #日本語セッシ");
     }
 }

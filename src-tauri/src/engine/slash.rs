@@ -50,17 +50,21 @@ pub async fn execute(
             // Resolve the target session's working dir for a readable label,
             // and reject if it is currently busy.
             let mut working_dir = None;
+            let mut index = 0u32;
             if let Some(agent) = agents.get(&binding.agent_id) {
                 for s in agent.discover_sessions().await {
                     if s.id == binding.session_id {
                         if s.state == crate::agent::SessionState::Busy {
-                            return SlashResult::Reply("Session is busy, please wait until idle".to_string());
+                            return SlashResult::Reply(busy_reply(
+                                s.index, &s.id, s.working_dir.as_deref(),
+                            ));
                         }
                         working_dir = s.working_dir.clone();
+                        index = s.index;
                     }
                 }
             }
-            let receipt = build_send_receipt(chat_id, &binding.session_id, working_dir.as_deref(), bindings);
+            let receipt = build_send_receipt(chat_id, &binding.session_id, working_dir.as_deref(), index, bindings);
             bindings.set_last_routed(chat_id, &binding.session_id);
             SlashResult::Inject { text: args.to_string(), receipt }
         }
@@ -91,7 +95,8 @@ async fn status(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<St
                 let pinned = if bindings.is_pinned(chat_id) { " [pinned]" } else { "" };
                 return SlashResult::Reply(format!(
                     "Session: {}\nAgent: {}\nState: {:?}\nDir: {}{}{}",
-                    s.id, s.agent, s.state, s.working_dir.unwrap_or_default(), muted, pinned
+                    super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref()),
+                    s.agent, s.state, s.working_dir.clone().unwrap_or_default(), muted, pinned
                 ));
             }
         }
@@ -100,56 +105,90 @@ async fn status(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<St
 }
 
 async fn list(agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
-    let mut lines = vec![];
+    let mut rows = vec![];
     for agent in agents.values() {
         for s in agent.discover_sessions().await {
             let state = format!("{:?}", s.state).to_lowercase();
-            lines.push(format!("==》  <<{}>>  {}  ({})", state, s.id, s.working_dir.unwrap_or_default()));
+            rows.push((s.index, list_line(s.index, &state, &s.id, s.working_dir.as_deref())));
         }
     }
-    if lines.is_empty() {
-        SlashResult::Reply("No active sessions".to_string())
-    } else {
-        SlashResult::Reply(lines.join("\n"))
+    if rows.is_empty() {
+        return SlashResult::Reply("No active sessions".to_string());
     }
+    // 多 agent 时逐个 agent 已各自有序，跨 agent 合并后需再排一次
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    SlashResult::Reply(rows.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n"))
 }
 
 async fn switch(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
     if args.is_empty() {
-        return SlashResult::Reply("Usage: /switch <session_id>".to_string());
+        return SlashResult::Reply("Usage: /switch <序号> 或 /switch <session_id>".to_string());
+    }
+    match resolve_session(args, agents).await {
+        Some(s) => bind_and_confirm(chat_id, &s, bindings),
+        None => SlashResult::Reply(format!("Session not found: {}", args)),
+    }
+}
+
+/// Resolve a user-typed session argument: the session number shown by `/list`
+/// first, then an id prefix. Session ids are hex, so `3f2a…` is both a plausible
+/// number and a plausible id prefix — hence the fallback rather than an either/or.
+/// `/switch` and `/pin` must agree here: now that digits mean session numbers,
+/// resolving them differently silently targets a different window.
+async fn resolve_session(
+    args: &str,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+) -> Option<crate::agent::SessionInfo> {
+    if let Some(target) = parse_switch_target(args) {
+        for agent in agents.values() {
+            for s in agent.discover_sessions().await {
+                if s.index == target {
+                    return Some(s);
+                }
+            }
+        }
     }
     for agent in agents.values() {
         for s in agent.discover_sessions().await {
             if s.id.starts_with(args) || s.id == args {
-                bindings.bind(chat_id, &s.agent, &s.id);
-                // Reset the drift baseline: an explicit switch is the new
-                // "expected" window, so the next /p shouldn't warn about it.
-                bindings.set_last_routed(chat_id, &s.id);
-                let label = super::label::window_label(&s.id, s.working_dir.as_deref());
-                return SlashResult::Reply(format!("Switched to {}\nDir: {}", label, s.working_dir.unwrap_or_default()));
+                return Some(s);
             }
         }
     }
-    SlashResult::Reply(format!("Session not found: {}", args))
+    None
+}
+
+/// Bind the chat to `session` and report it. Resets the drift baseline: an
+/// explicit switch is the new "expected" window, so the next /p shouldn't warn.
+fn bind_and_confirm(
+    chat_id: &str,
+    session: &crate::agent::SessionInfo,
+    bindings: &Arc<BindingStore>,
+) -> SlashResult {
+    bindings.bind(chat_id, &session.agent, &session.id);
+    bindings.set_last_routed(chat_id, &session.id);
+    let label = super::label::indexed_label(session.index, &session.id, session.working_dir.as_deref());
+    SlashResult::Reply(format!(
+        "Switched to {}\nDir: {}",
+        label,
+        session.working_dir.clone().unwrap_or_default()
+    ))
 }
 
 /// `/pin` pins the chat's current binding so hook events stop drifting active
-/// away from it. `/pin <id>` first switches to the matching session, then pins.
+/// away from it. `/pin <序号>` / `/pin <id>` first switches to the matching
+/// session, then pins.
 async fn pin(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
-    // With an argument, resolve + bind to the target first (reusing switch).
+    // With an argument, resolve + bind to the target first (same rules as /switch).
     if !args.is_empty() {
-        for agent in agents.values() {
-            for s in agent.discover_sessions().await {
-                if s.id.starts_with(args) || s.id == args {
-                    bindings.bind(chat_id, &s.agent, &s.id);
-                    bindings.set_last_routed(chat_id, &s.id);
-                    bindings.set_pinned(chat_id, true);
-                    let label = super::label::window_label(&s.id, s.working_dir.as_deref());
-                    return SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label));
-                }
-            }
-        }
-        return SlashResult::Reply(format!("Session not found: {}", args));
+        let Some(s) = resolve_session(args, agents).await else {
+            return SlashResult::Reply(format!("Session not found: {}", args));
+        };
+        bindings.bind(chat_id, &s.agent, &s.id);
+        bindings.set_last_routed(chat_id, &s.id);
+        bindings.set_pinned(chat_id, true);
+        let label = super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref());
+        return SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label));
     }
 
     // No argument: pin whatever the chat is currently bound to.
@@ -157,9 +196,12 @@ async fn pin(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents: &H
         Some(b) => b,
         None => return SlashResult::Reply("No session bound. Use /switch <id> first.".to_string()),
     };
-    let working_dir = session_working_dir(&binding.agent_id, &binding.session_id, agents).await;
+    let found = find_session(&binding.agent_id, &binding.session_id, agents).await;
+    let label = match &found {
+        Some(s) => super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref()),
+        None => super::label::window_label(&binding.session_id, None),
+    };
     bindings.set_pinned(chat_id, true);
-    let label = super::label::window_label(&binding.session_id, working_dir.as_deref());
     SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label))
 }
 
@@ -173,18 +215,23 @@ async fn unpin(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<Str
         return SlashResult::Reply("当前未固定".to_string());
     }
     bindings.set_pinned(chat_id, false);
-    let working_dir = session_working_dir(&binding.agent_id, &binding.session_id, agents).await;
-    let label = super::label::window_label(&binding.session_id, working_dir.as_deref());
+    let found = find_session(&binding.agent_id, &binding.session_id, agents).await;
+    let label = match &found {
+        Some(s) => super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref()),
+        None => super::label::window_label(&binding.session_id, None),
+    };
     SlashResult::Reply(format!("已解除固定 {}\nactive 将随 hook 事件自动漂移", label))
 }
 
-/// Look up a session's working dir for labeling. Returns None when the session
-/// is no longer discoverable.
-async fn session_working_dir(agent_id: &str, session_id: &str, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> Option<String> {
+/// Look up a session for labeling. Returns None when the session is no longer
+/// discoverable.
+async fn find_session(
+    agent_id: &str,
+    session_id: &str,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+) -> Option<crate::agent::SessionInfo> {
     let agent = agents.get(agent_id)?;
-    agent.discover_sessions().await.into_iter()
-        .find(|s| s.id == session_id)
-        .and_then(|s| s.working_dir)
+    agent.discover_sessions().await.into_iter().find(|s| s.id == session_id)
 }
 
 /// Build the receipt shown after a successful `/p`. Confirms which window the
@@ -195,9 +242,10 @@ fn build_send_receipt(
     chat_id: &str,
     target_session: &str,
     target_dir: Option<&str>,
+    target_index: u32,
     bindings: &Arc<BindingStore>,
 ) -> String {
-    let target_label = super::label::window_label(target_session, target_dir);
+    let target_label = super::label::indexed_label(target_index, target_session, target_dir);
     match bindings.get_last_routed(chat_id) {
         Some(prev) if prev != target_session => {
             let prev_label = super::label::window_label(&prev, None);
@@ -278,8 +326,8 @@ async fn resolve_permission(
 const HELP_TEXT: &str = "\
 /status - Show current session state
 /list - List all active sessions
-/switch <id> - Switch to session
-/pin [id] - Pin current (or <id>) session against active drift
+/switch <序号|id> - Switch to session (序号见 /list)
+/pin [序号|id] - Pin current (or given) session against active drift
 /unpin - Release pin, resume active drift
 /change [agent] - Switch agent (list if no arg)
 /skill <keyword> - Search skills by name/description
@@ -304,15 +352,20 @@ async fn radar(agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult
     for agent in agents.values() {
         agent.rediscover();
     }
-    let mut lines = vec![];
+    let mut rows = vec![];
     for agent in agents.values() {
         for s in agent.discover_sessions().await {
-            lines.push(format!("[{}] {} {:?} ({})", s.agent, s.id, s.state, s.working_dir.unwrap_or_default()));
+            rows.push((s.index, format!(
+                "#{} [{}] {} {:?} ({})",
+                s.index, s.agent, s.id, s.state, s.working_dir.clone().unwrap_or_default()
+            )));
         }
     }
-    if lines.is_empty() {
+    if rows.is_empty() {
         SlashResult::Reply("Radar complete. No sessions found.".to_string())
     } else {
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        let lines: Vec<String> = rows.into_iter().map(|(_, line)| line).collect();
         SlashResult::Reply(format!("Radar complete. {} session(s):\n{}", lines.len(), lines.join("\n")))
     }
 }
@@ -616,6 +669,129 @@ mod tests {
         // Q0 has no question 0 (1-based), so it's treated as plain text.
         assert_eq!(parse_question_target("Q0 1"), (None, "Q0 1"));
     }
+
+    #[test]
+    fn switch_target_reads_a_bare_number() {
+        assert_eq!(parse_switch_target("3"), Some(3));
+        assert_eq!(parse_switch_target("12"), Some(12));
+    }
+
+    #[test]
+    fn switch_target_reads_a_hash_prefixed_number() {
+        assert_eq!(parse_switch_target("#3"), Some(3));
+    }
+
+    #[test]
+    fn switch_target_ignores_a_hex_session_id() {
+        // session id 是十六进制，"3f2a..." 以数字开头但不是序号
+        assert_eq!(parse_switch_target("3f2a1b"), None);
+        assert_eq!(parse_switch_target("a3f2c1"), None);
+    }
+
+    #[test]
+    fn switch_target_rejects_zero_and_empty() {
+        // 序号 1-based；"#0" 没有对应会话
+        assert_eq!(parse_switch_target("0"), None);
+        assert_eq!(parse_switch_target("#0"), None);
+        assert_eq!(parse_switch_target(""), None);
+        assert_eq!(parse_switch_target("#"), None);
+    }
+
+    #[test]
+    fn busy_reply_names_the_session() {
+        // 多窗口下不带标识的 "session is busy" 等于什么都没说
+        let reply = busy_reply(3, "b7e91234", Some("/Users/x/other_proj"));
+        assert!(reply.contains("#3"), "missing index: {}", reply);
+        assert!(reply.contains("other_proj"), "missing project: {}", reply);
+        assert!(reply.contains("#b7e912"), "missing short id: {}", reply);
+    }
+
+    #[test]
+    fn busy_reply_survives_a_missing_working_dir() {
+        let reply = busy_reply(1, "a3f2c1d9", None);
+        assert!(reply.contains("#1"));
+        assert!(reply.contains("#a3f2c1"));
+    }
+
+    #[test]
+    fn list_line_starts_with_the_index() {
+        let line = list_line(2, "idle", "b7e91234", Some("/Users/x/other_proj"));
+        assert!(line.starts_with("#2 "), "index must lead the line: {}", line);
+        assert!(line.contains("<<idle>>"));
+        assert!(line.contains("other_proj · #b7e912"));
+        assert!(line.contains("/Users/x/other_proj"));
+    }
+
+    #[test]
+    fn pin_by_number_targets_the_session_with_that_index() {
+        // 本分支教会用户"数字就是会话序号"，/pin 3 必须和 /switch 3 指同一个窗口，
+        // 否则会静默绑定并固定到一个 id 以 3 开头的别的会话。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let connector = Arc::new(crate::ClaudeCodeConnector::new("/tmp"));
+            connector.handle_hook_event(crate::hook::server::HookEvent::PromptSubmit {
+                session_id: "pin-by-number-target".into(),
+                prompt: None,
+                cwd: Some("/tmp/pin_proj".into()),
+            });
+            let agents: HashMap<String, Arc<dyn AgentConnector>> =
+                HashMap::from([("claude-code".to_string(), connector.clone() as Arc<dyn AgentConnector>)]);
+            let target = connector.discover_sessions().await
+                .into_iter()
+                .find(|s| s.id == "pin-by-number-target")
+                .expect("session should be discoverable");
+
+            let bindings = Arc::new(BindingStore::new());
+            let result = pin(&target.index.to_string(), "chat-pin", &bindings, &agents).await;
+
+            match result {
+                SlashResult::Reply(text) => assert!(
+                    text.contains(&format!("#{}", target.index)),
+                    "reply should name the targeted session: {}",
+                    text
+                ),
+                _ => panic!("expected Reply"),
+            }
+            let binding = bindings.get("chat-pin").expect("chat should be bound");
+            assert_eq!(binding.session_id, "pin-by-number-target");
+            assert!(bindings.is_pinned("chat-pin"));
+        });
+    }
+
+    #[test]
+    fn switch_by_id_prefix_binds_matching_session() {
+        // Exercises the fallback loop in resolve_session: deleting lines 151-157
+        // would make /switch and /pin both return "Session not found" for any
+        // non-numeric argument, breaking /switch abc123 and /pin abc123 together.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let connector = Arc::new(crate::ClaudeCodeConnector::new("/tmp"));
+            // Session id starts with "faedc0" — no numeric parse, so the
+            // index path returns None and the fallback must match by prefix.
+            connector.handle_hook_event(crate::hook::server::HookEvent::PromptSubmit {
+                session_id: "faedc0-prefix-target".into(),
+                prompt: None,
+                cwd: Some("/tmp/prefix_proj".into()),
+            });
+            let agents: HashMap<String, Arc<dyn AgentConnector>> =
+                HashMap::from([("claude-code".to_string(), connector.clone() as Arc<dyn AgentConnector>)]);
+
+            let bindings = Arc::new(BindingStore::new());
+            // "faedc0" is not parseable as a number, so this must go through the fallback.
+            let result = switch("faedc0", "chat-sw", &bindings, &agents).await;
+
+            match result {
+                SlashResult::Reply(text) => assert!(
+                    text.contains("faedc0"),
+                    "reply should name the targeted session: {}",
+                    text,
+                ),
+                _ => panic!("expected Reply"),
+            }
+            let binding = bindings.get("chat-sw").expect("chat should be bound");
+            assert_eq!(binding.session_id, "faedc0-prefix-target");
+        });
+    }
 }
 
 async fn clear_input(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
@@ -813,6 +989,41 @@ async fn answer_question(
         drop(map);
         SlashResult::Reply(progress)
     }
+}
+
+/// Parse a `/switch` argument as a session number: `3` or `#3`.
+///
+/// Returns `None` for anything that is not a plain 1-based number, including
+/// hex session ids that merely start with a digit (`3f2a1b`) — those must still
+/// fall through to prefix matching.
+fn parse_switch_target(args: &str) -> Option<u32> {
+    let digits = args.trim().strip_prefix('#').unwrap_or(args.trim());
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| *n >= 1)
+}
+
+/// The reply for a `/p` aimed at a session that is still working. Names the
+/// session: with several windows open, an unqualified "busy" says nothing.
+fn busy_reply(index: u32, session_id: &str, working_dir: Option<&str>) -> String {
+    format!(
+        "⏳ [{}] 正忙，请等待空闲后再发送",
+        super::label::indexed_label(index, session_id, working_dir)
+    )
+}
+
+/// One `/list` row, led by the session number the user types into `/switch`.
+/// Replaces the old `==》` marker: the number carries the same "this is a row"
+/// signal and is actionable, so keeping both would just be noise.
+fn list_line(index: u32, state: &str, session_id: &str, working_dir: Option<&str>) -> String {
+    format!(
+        "#{}  <<{}>>  {}  ({})",
+        index,
+        state,
+        super::label::window_label(session_id, working_dir),
+        working_dir.unwrap_or_default(),
+    )
 }
 
 const ANSWER_USAGE: &str = "用法: /answer N（单选）, /answer N M（多选）, /answer N 文本（Other）; 多问题用 /answer Q2 1";

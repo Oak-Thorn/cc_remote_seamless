@@ -15,6 +15,8 @@ pub struct SessionInfo {
     pub state: SessionState,
     #[serde(rename = "workingDir")]
     pub working_dir: Option<String>,
+    /// Stable, user-facing session number. See [`index`].
+    pub index: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -35,5 +37,6 @@ pub trait AgentConnector: Send + Sync {
     fn rediscover(&self) {}
 }
 
+pub mod index;
 pub mod claude_code;
 pub mod pi;

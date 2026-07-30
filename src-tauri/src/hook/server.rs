@@ -38,6 +38,14 @@ pub enum HookEvent {
     PreCompact { session_id: String, cwd: Option<String> },
     PostCompact { session_id: String, cwd: Option<String> },
     PermissionRequest { session_id: String, tool: String, input: String, cwd: Option<String>, request_id: String },
+    /// A clarification request nobody answered in time, already resolved with
+    /// its default. Emitted so the decision can be announced over IM instead of
+    /// silently letting a Bash or Write through. `agent_id` is stamped by the
+    /// handler that timed out, since the payload itself carries no agent field.
+    /// `waited_secs` is the wait the handler actually used: the setting is
+    /// runtime-mutable, so re-reading it when the notice is built would report a
+    /// number this request never waited.
+    PermissionTimedOut { session_id: String, agent_id: &'static str, tool: String, summary: String, waited_secs: u64 },
     PiSessionStart { session_id: String, cwd: Option<String>, pid: Option<i32>, inject_port: Option<u16> },
     PiSessionEnd { session_id: String },
     PiInput { session_id: String, text: String, cwd: Option<String> },
@@ -127,8 +135,9 @@ struct HookState {
 /// the connection and axum drops this handler future. Without this guard the
 /// `tx` waiter would linger in the map, so the popup coordinator would keep
 /// `waiter_pending == true` and never dismiss the now-orphaned popup (until the
-/// 590s timeout). Dropping while still `armed` removes the waiter so the
-/// coordinator sees `!waiter_pending` and dismisses the popup on its next tick.
+/// configured clarify timeout). Dropping while still `armed` removes the waiter
+/// so the coordinator sees `!waiter_pending` and dismisses the popup on its next
+/// tick.
 struct WaiterCleanup {
     waiters: PermissionWaiters,
     request_id: String,
@@ -160,6 +169,42 @@ impl Drop for WaiterCleanup {
             }
         });
     }
+}
+
+/// Resolve a timed-out waiter with its default answer and announce it.
+///
+/// Takes the entry out of the map first: the default depends on the request's
+/// own `input` and on any answers already collected over IM, both of which live
+/// in the entry the old code discarded before building its response.
+async fn resolve_by_timeout(
+    state: &Arc<HookState>,
+    request_id: &str,
+    tool: &str,
+    session_id: &str,
+    agent_id: &'static str,
+    waited_secs: u64,
+) -> PermissionResponse {
+    let entry = state.permission_waiters.lock().await.remove(request_id);
+    let (response, summary) = match entry {
+        Some(e) => (
+            crate::hook::timeout_default::default_response(&e.input, &e.pending_answers),
+            crate::hook::timeout_default::describe(&e.input),
+        ),
+        // Already gone (resolved or abandoned); still answer CC so it unblocks.
+        None => (PermissionResponse::allow(), "已按默认放行".to_string()),
+    };
+    tracing::warn!(
+        "Request timed out after {}s: tool={} id={} — {}",
+        waited_secs, tool, request_id, summary,
+    );
+    let _ = state.tx.send(HookEvent::PermissionTimedOut {
+        session_id: session_id.to_string(),
+        agent_id,
+        tool: tool.to_string(),
+        summary,
+        waited_secs,
+    });
+    response
 }
 
 pub async fn start_hook_server(port: u16, tx: HookEventSender, permission_waiters: PermissionWaiters) -> Result<(), String> {
@@ -379,15 +424,25 @@ async fn handle_elicitation(
 
     info!("Elicitation waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    // Read the setting once: it is runtime-mutable, so the wait and the notice
+    // must both come from this same snapshot.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
         }
-        _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+        // Sender dropped: the request was abandoned (e.g. the popup coordinator
+        // dropped a stale waiter), not waited out. Answering by default would
+        // let a Bash/Write through that nobody ever saw.
+        Ok(Err(_)) => {
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code", waited_secs).await;
+            cleanup.disarm();
+            response
         }
     };
     Json(PermissionHookOutput {
@@ -447,7 +502,7 @@ async fn handle_permission(
     let mut cleanup = WaiterCleanup::new(state.permission_waiters.clone(), request_id.clone());
 
     let _ = state.tx.send(HookEvent::PermissionRequest {
-        session_id,
+        session_id: session_id.clone(),
         tool: tool.clone(),
         input,
         cwd,
@@ -456,16 +511,23 @@ async fn handle_permission(
 
     info!("Permission request waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    // Snapshot the wait; see handle_elicitation.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             // respond_permission already removed the entry.
             cleanup.disarm();
             response
         }
-        _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+        // Sender dropped: abandoned, not waited out. See handle_elicitation.
+        Ok(Err(_)) => {
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code", waited_secs).await;
+            cleanup.disarm();
+            response
         }
     };
     Json(PermissionHookOutput {
@@ -555,22 +617,29 @@ async fn handle_pi_permission(
     let mut cleanup = WaiterCleanup::new(state.permission_waiters.clone(), request_id.clone());
 
     let _ = state.tx.send(HookEvent::PiPermissionRequest {
-        session_id,
+        session_id: session_id.clone(),
         tool: tool.clone(),
         input,
         cwd,
         request_id: request_id.clone(),
     });
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    // Snapshot the wait; see handle_elicitation.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
         }
-        _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+        // Sender dropped: abandoned, not waited out. See handle_elicitation.
+        Ok(Err(_)) => {
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "pi", waited_secs).await;
+            cleanup.disarm();
+            response
         }
     };
     Json(decision)
@@ -734,5 +803,370 @@ mod tests {
                 "decision": { "behavior": "allow" }
             }
         }));
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_ask_user_question_returns_first_option() {
+        let (state, mut rx) = make_state();
+        let question_input = serde_json::json!({
+            "questions": [{
+                "question": "Choose?",
+                "options": [
+                    {"label": "First"},
+                    {"label": "Second"}
+                ]
+            }]
+        });
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: question_input.clone(),
+            tool: "Tool".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req1".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req1", "Tool", "sess", "pi", 590).await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: Some(ui), .. } => {
+                assert_eq!(ui.get("answers").unwrap(), &serde_json::json!({"Choose?": "First"}));
+                assert_eq!(ui.get("questions").unwrap(), question_input.get("questions").unwrap());
+            }
+            _ => panic!("expected Allow with updatedInput"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, .. } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(agent_id, "pi");
+                assert_eq!(tool, "Tool");
+            }
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_plain_tool_returns_bare_allow() {
+        // Delayed auto-approve: Bash/Write with no questions times out and is allowed.
+        let (state, mut rx) = make_state();
+        let plain_input = serde_json::json!({ "command": "ls -la" });
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: plain_input,
+            tool: "Bash".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req2".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req2", "Bash", "sess", "claude-code", 590).await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: None, updated_permissions: None } => {}
+            _ => panic!("expected bare Allow"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { .. } => {}
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_preserves_pending_answers() {
+        let (state, _rx) = make_state();
+        let question_input = serde_json::json!({
+            "questions": [
+                {"question": "Q1?", "options": [{"label": "A1"}, {"label": "A2"}]},
+                {"question": "Q2?", "options": [{"label": "B1"}]}
+            ]
+        });
+
+        let mut pending = HashMap::new();
+        pending.insert("Q1?".to_string(), "A2".to_string());
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: question_input.clone(),
+            tool: "Tool".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: pending,
+        };
+        state.permission_waiters.lock().await.insert("req3".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req3", "Tool", "sess", "claude-code", 590).await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: Some(ui), .. } => {
+                let answers = ui.get("answers").unwrap();
+                assert_eq!(answers.get("Q1?").unwrap(), &serde_json::json!("A2"));
+                assert_eq!(answers.get("Q2?").unwrap(), &serde_json::json!("B1"));
+            }
+            _ => panic!("expected Allow with answers"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_removes_waiter_entry() {
+        let (state, _rx) = make_state();
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: serde_json::json!({"command": "test"}),
+            tool: "Bash".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req4".to_string(), entry);
+
+        assert!(state.permission_waiters.lock().await.contains_key("req4"));
+
+        resolve_by_timeout(&state, "req4", "Bash", "sess", "claude-code", 590).await;
+
+        assert!(!state.permission_waiters.lock().await.contains_key("req4"));
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_emits_event_with_correct_agent_id() {
+        let (state, mut rx) = make_state();
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: serde_json::json!({"command": "test"}),
+            tool: "Write".to_string(),
+            session_id: "sess123".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req5".to_string(), entry);
+
+        resolve_by_timeout(&state, "req5", "Write", "sess123", "pi", 590).await;
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, .. } => {
+                assert_eq!(session_id, "sess123");
+                assert_eq!(tool, "Write");
+                assert_eq!(agent_id, "pi");
+            }
+            _ => panic!("expected PermissionTimedOut with agent_id=pi"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_missing_entry_still_returns_allow_and_emits_event() {
+        let (state, mut rx) = make_state();
+
+        // Request id not registered; entry already gone.
+        let resp = resolve_by_timeout(&state, "nonexistent", "Bash", "sess", "claude-code", 590).await;
+
+        match resp {
+            PermissionResponse::Allow { .. } => {}
+            _ => panic!("expected Allow response"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, summary, .. } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(agent_id, "claude-code");
+                assert_eq!(tool, "Bash");
+                assert_eq!(summary, "已按默认放行");
+            }
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_event_reports_the_wait_that_actually_elapsed() {
+        // 超时时长是运行时可改的 static；请求在飞行中被改设置时，通知必须报
+        // 这次真正等过的秒数，而不是发通知那一刻读到的新值。
+        let (state, mut rx) = make_state();
+
+        resolve_by_timeout(&state, "req-waited", "Bash", "sess", "claude-code", 42).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionTimedOut { waited_secs, .. } => {
+                assert_eq!(waited_secs, 42);
+                assert_ne!(
+                    waited_secs, crate::clarify_timeout::secs(),
+                    "event must carry the captured wait, not the current setting",
+                );
+            }
+            other => panic!("expected PermissionTimedOut, got {:?}", other),
+        }
+    }
+
+    /// Drop the handler's waiter the way the popup coordinator does when it
+    /// judges an on-screen request stale: remove the entry, which drops its
+    /// `oneshot::Sender` and wakes the handler with `Ok(Err(_))`.
+    async fn drop_pending_waiter(waiters: &PermissionWaiters) {
+        let request_id = loop {
+            if let Some(id) = waiters.lock().await.keys().next().cloned() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        waiters.lock().await.remove(&request_id);
+    }
+
+    #[tokio::test]
+    async fn permission_with_dropped_waiter_denies_without_a_timeout_notice() {
+        // Abandoned is not the same as waited out: answering by default here
+        // would ALLOW a Bash nobody ever saw, and announce a wait that never
+        // happened.
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_permission(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned request must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionRequest { .. } => {}
+            other => panic!("expected PermissionRequest first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned request must not emit a timeout notice",
+        );
+    }
+
+    #[tokio::test]
+    async fn pi_permission_with_dropped_waiter_denies_without_a_timeout_notice() {
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_pi_permission(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0 {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned request must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PiPermissionRequest { .. } => {}
+            other => panic!("expected PiPermissionRequest first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned request must not emit a timeout notice",
+        );
+    }
+
+    #[tokio::test]
+    async fn elicitation_with_dropped_waiter_denies_without_a_timeout_notice() {
+        // Elicitation shares the same popup coordinator that drops stale waiters
+        // via Ok(Err(_)); merging that arm into `_ =>` would auto-allow a Bash
+        // nobody ever saw and emit a spurious PermissionTimedOut.
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_elicitation(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned elicitation must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::Elicitation { .. } => {}
+            other => panic!("expected Elicitation first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned elicitation must not emit a timeout notice",
+        );
+    }
+
+    /// `start_paused` makes the configured 30–590s wait elapse instantly: the
+    /// runtime advances its clock once nothing else can make progress, so the
+    /// real elapsed-timeout branch is testable without sleeping.
+    ///
+    /// NOTE: `clarify_timeout` is a process-wide static; `cargo test` runs tests
+    /// in parallel. We avoid asserting a literal by snapshotting the value we set
+    /// immediately before spawning the handler — exactly mirroring what the
+    /// handler itself does — then comparing the event's `waited_secs` against
+    /// that snapshot. If another test mutates the static between our set and the
+    /// handler's read, both the snapshot and the event will reflect the same
+    /// clobbered value and the assert still holds. The only scenario that could
+    /// produce a mismatch is if a concurrent test mutates the static *after* the
+    /// handler reads it but *before* the event is emitted — impossible, since
+    /// the handler sets `waited_secs` once before the await and never re-reads.
+    #[tokio::test(start_paused = true)]
+    async fn permission_that_really_times_out_allows_and_notifies() {
+        let (state, mut rx) = make_state();
+
+        // Use a non-default value so the assertion is sensitive: replacing
+        // `waited_secs` with a literal `7` in resolve_by_timeout would fail.
+        crate::clarify_timeout::set_secs(60);
+        let expected_secs = crate::clarify_timeout::secs();
+
+        let out = handle_permission(State(state.clone()), Json(serde_json::json!({
+            "session_id": "sess",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" }
+        }))).await;
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Allow { .. } => {}
+            other => panic!("a real timeout answers with the request's default, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionRequest { .. } => {}
+            other => panic!("expected PermissionRequest first, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionTimedOut { session_id, tool, waited_secs, .. } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(tool, "Bash");
+                assert_eq!(waited_secs, expected_secs,
+                    "waited_secs must carry the snapshot from handler entry, not a hardcoded value");
+            }
+            other => panic!("expected PermissionTimedOut, got {:?}", other),
+        }
+
+        // Restore default so we don't bleed into other tests.
+        crate::clarify_timeout::set_secs(crate::clarify_timeout::DEFAULT_SECS);
     }
 }

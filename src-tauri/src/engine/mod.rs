@@ -99,7 +99,7 @@ impl Engine {
         for agent in self.agents.values() {
             for s in agent.discover_sessions().await {
                 if s.id == session_id {
-                    return label::window_label(session_id, s.working_dir.as_deref());
+                    return label::indexed_label(s.index, session_id, s.working_dir.as_deref());
                 }
             }
         }
@@ -118,6 +118,31 @@ impl Engine {
                         if let Err(e) = platform.send_text(chat_id, &labeled).await {
                             warn!("Forward to {} failed: {}", pid, e);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send a notice to every platform configured for `agent_id`, ignoring the
+    /// live chat binding. Timeout notices exist so the user can see, in IM
+    /// history, what got auto-approved while they were away — but the active
+    /// binding drifts continuously (any session sharing the agent rebinds it
+    /// on PromptSubmit/PermissionRequest/Stop/Elicitation/PiInput/etc.), so by
+    /// the time a 30-590s wait elapses the binding has very likely moved on,
+    /// and a session that was never bound fails the same way. Gating on the
+    /// binding here would silently drop the exact notice this feature exists
+    /// to guarantee. The session_label prefix still tells the user which
+    /// session it refers to, so an unconditional send stays unambiguous.
+    pub async fn notify_platforms_unconditionally(&self, agent_id: &str, session_id: &str, text: &str) {
+        let platform_ids = self.platforms_for_agent(agent_id);
+        let labeled = format!("[{}]\n{}", self.session_label(session_id).await, text);
+        for pid in platform_ids {
+            if let Some(platform) = self.platforms.get(pid) {
+                if let Some(chat_id) = self.platform_chat_ids.get(pid) {
+                    tracing::info!("Notifying platform={} chat_id={} unconditionally (app->im)", pid, chat_id);
+                    if let Err(e) = platform.send_text(chat_id, &labeled).await {
+                        warn!("Notify {} failed: {}", pid, e);
                     }
                 }
             }
@@ -146,6 +171,12 @@ impl Engine {
         for agent in self.agents.values() {
             all.extend(agent.discover_sessions().await);
         }
+        // Each agent's discover_sessions() returns results sorted by index ascending,
+        // but concatenating multiple agents' sorted lists does not maintain global order.
+        // The user-visible session number (index) must be consistent across all platforms
+        // (desktop widget, IM /list command, /switch command), so we sort the combined
+        // list by index ascending before returning.
+        all.sort_unstable_by_key(|s| s.index);
         all
     }
 
@@ -323,3 +354,142 @@ fn resolve_engine_sound_path(name: &str, resource_dir: Option<&str>) -> String {
     // Fallback: macOS system sounds (only .aiff)
     format!("/System/Library/Sounds/{}.aiff", name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClaudeCodeConnector;
+    use crate::PiConnector;
+    use crate::hook::server::HookEvent;
+    use crate::platform::{IMPlatform, MessageSender};
+    use std::sync::Mutex as StdMutex;
+
+    /// Minimal `IMPlatform` test double that records `send_text` calls instead
+    /// of talking to a real chat backend.
+    struct RecordingPlatform {
+        id: String,
+        sent: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IMPlatform for RecordingPlatform {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        async fn connect(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, chat_id: &str, text: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push((chat_id.to_string(), text.to_string()));
+            Ok(())
+        }
+        fn subscribe(&self, _sender: MessageSender) {}
+        async fn disconnect(&self) {}
+    }
+
+    #[test]
+    fn get_sessions_returns_all_sessions_sorted_by_index() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+
+            let claude_code = Arc::new(ClaudeCodeConnector::new("/tmp"));
+            let pi = Arc::new(PiConnector::new());
+            engine.register_agent(claude_code.clone());
+            engine.register_agent(pi.clone());
+
+            // Allocate the numbers alternating between agents, so index order
+            // interleaves the two agents. No concatenation of per-agent lists can
+            // reproduce that order — which is what makes this test fail if the
+            // cross-agent sort is dropped.
+            let expected = ["mix-pi-1", "mix-cc-1", "mix-pi-2", "mix-cc-2", "mix-pi-3", "mix-cc-3"];
+            for id in expected {
+                crate::agent::index::index_for(id);
+            }
+
+            for id in ["mix-cc-1", "mix-cc-2", "mix-cc-3"] {
+                claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                    session_id: id.into(),
+                    prompt: None,
+                    cwd: None,
+                });
+            }
+            for id in ["mix-pi-1", "mix-pi-2", "mix-pi-3"] {
+                pi.handle_hook_event(HookEvent::PiSessionStart {
+                    session_id: id.into(),
+                    cwd: None,
+                    pid: None,
+                    inject_port: None,
+                });
+            }
+
+            let sessions = engine.get_sessions().await;
+
+            let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(
+                got, expected,
+                "get_sessions() must return sessions sorted by index ascending; indices were {:?}",
+                sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
+            );
+        });
+    }
+
+    #[test]
+    fn notify_platforms_unconditionally_delivers_even_when_binding_points_elsewhere() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+
+            let claude_code = Arc::new(ClaudeCodeConnector::new("/tmp"));
+            engine.register_agent(claude_code.clone());
+
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let platform = Arc::new(RecordingPlatform {
+                id: "feishu".to_string(),
+                sent: sent.clone(),
+            });
+            engine.register_platform(platform.clone());
+            engine.set_platform_chat_id("feishu", "chat-1");
+            engine.set_agent_platforms(HashMap::from([
+                ("claude-code".to_string(), vec!["feishu".to_string()]),
+            ]));
+
+            // Create two sessions; bind the chat to a DIFFERENT session than
+            // the one that timed out, simulating binding drift during the wait.
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "timed-out-session".into(),
+                prompt: None,
+                cwd: None,
+            });
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "other-session".into(),
+                prompt: None,
+                cwd: None,
+            });
+            engine.bindings.bind("chat-1", "claude-code", "other-session");
+
+            engine.notify_platforms_unconditionally("claude-code", "timed-out-session", "timeout notice").await;
+
+            let calls = sent.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "notice must be delivered regardless of which session the binding currently points at; got {:?}",
+                calls
+            );
+            let (chat_id, text) = &calls[0];
+            assert_eq!(chat_id, "chat-1");
+            assert!(
+                text.contains("timed-out-session") || text.contains("timeout notice"),
+                "notice text should carry the session label and the notice body; got {:?}",
+                text
+            );
+            assert!(text.ends_with("timeout notice"), "notice text should end with the given body; got {:?}", text);
+        });
+    }
+}
+

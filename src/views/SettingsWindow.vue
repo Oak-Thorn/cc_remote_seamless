@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from "vue";
-import { useSettingsStore } from "../stores/settings";
+import { useSettingsStore, CLARIFY_TIMEOUT_MIN, CLARIFY_TIMEOUT_MAX } from "../stores/settings";
 import FloatingIconView from "../components/icons/FloatingIcon.vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getVersion } from "@tauri-apps/api/app";
@@ -39,6 +39,16 @@ function close() {
   getCurrentWindow().close();
 }
 
+async function onClarifyTimeoutChange(event: Event) {
+  const el = event.target as HTMLInputElement;
+  const raw = Number(el.value);
+  if (!Number.isFinite(raw)) return;
+  await settings.setClarifyTimeout(Math.round(raw));
+  // 钳制结果与 store 原值相同时 Vue 没有变化可 patch，输入框会留着用户输入的
+  // 越界数字，用户读到的等待时间与实际生效的不一致。
+  el.value = String(settings.clarifyTimeout);
+}
+
 onMounted(async () => {
   await invoke("fix_svg_icons").catch(() => {});
   const raw = await invoke<string>("get_config_path").catch(() => "~/.cc-remote/config.toml");
@@ -49,6 +59,7 @@ onMounted(async () => {
   logDir.value = home && rawLogDir.startsWith(home) ? "~" + rawLogDir.slice(home.length) : rawLogDir;
   await settings.loadLogToFile();
   await settings.loadPreventSleep();
+  await settings.loadClarifyTimeout();
   await settings.loadAvailableSounds();
   await reloadIcons();
   appVersion.value = await getVersion().catch(() => "");
@@ -239,6 +250,25 @@ async function reloadSounds() {
             </label>
           </div>
           <p class="log-hint">Prevents idle sleep so messages sent from IM always reach this machine. Feishu pushes events over a live connection and does not resend them, so anything that arrives while the Mac is asleep is lost. The display still sleeps normally, and closing the lid or sleeping manually still works. Increases power draw on battery.</p>
+          <div class="log-toggle-row">
+            <span class="log-toggle-label">澄清/权限请求超时（秒）</span>
+            <input
+              class="timeout-input"
+              data-test="clarify-timeout"
+              type="number"
+              :min="CLARIFY_TIMEOUT_MIN"
+              :max="CLARIFY_TIMEOUT_MAX"
+              step="10"
+              :value="settings.clarifyTimeout"
+              @change="onClarifyTimeoutChange"
+            />
+          </div>
+          <p class="log-hint">
+            无人处理的澄清或权限请求等待多久后自动作答，范围 {{ CLARIFY_TIMEOUT_MIN }}–{{ CLARIFY_TIMEOUT_MAX }} 秒
+            （上限由 Claude Code 的 hook 超时决定）。超时后请求将按<strong>默认放行</strong>：
+            问题类取每题第一个选项，其他工具等同 allow —— 这包括文件写入与<strong>命令执行</strong>。
+            每次超时都会在 IM 中留下一条通知。
+          </p>
         </div>
         <!-- Config File -->
         <div v-else-if="activeTab === 'imconfig'" class="panel">
@@ -427,6 +457,7 @@ chat_id = "&lt;your_chat_id&gt;"</pre>
 .step-code { font-family: monospace; font-size: 11px; color: #334155; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 4px; padding: 6px 10px; margin: 6px 0 0 0; white-space: pre; line-height: 1.6; }
 .log-toggle-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 10px; }
 .log-toggle-label { font-size: 12px; font-weight: 600; color: #374151; }
+.timeout-input { width: 88px; padding: 4px 8px; font-size: 12px; text-align: right; border: 1px solid #cbd5e1; border-radius: 6px; color: #374151; }
 .log-hint { font-size: 11px; color: #64748b; margin: 0; line-height: 1.5; }
 .toggle { position: relative; display: inline-block; width: 40px; height: 22px; flex-shrink: 0; }
 .toggle input { opacity: 0; width: 0; height: 0; }

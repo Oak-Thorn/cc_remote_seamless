@@ -7,8 +7,9 @@ pub mod window;
 pub mod config;
 pub mod logging;
 pub mod auto_approve;
+pub mod clarify_timeout;
 pub mod power;
-mod commands;
+pub mod commands;
 
 use agent::claude_code::ClaudeCodeConnector;
 use agent::pi::PiConnector;
@@ -49,6 +50,10 @@ pub fn run() {
     // Hold the assertion from startup, before any window exists: a pushed IM
     // event that arrives while the Mac is asleep is dropped, not replayed.
     power::set_enabled(config::prevent_sleep());
+
+    // Read before the hook server exists: a request arriving in the first
+    // seconds must already wait for the configured time, not the default.
+    clarify_timeout::set_secs(config::clarify_timeout_secs());
 
     install_pi_extension();
     install_claude_hooks(hook_port);
@@ -360,6 +365,24 @@ pub fn run() {
                             "session_id": session_id,
                         }));
                     }
+                    if let HookEvent::PermissionTimedOut { ref session_id, agent_id, ref tool, ref summary, waited_secs } = event {
+                        // 静默自动放行是 2026-07-28 那类"消息消失"问题的同型：
+                        // 用户必须能在 IM 历史里看到超时后发生了什么。
+                        let notice = format!(
+                            "⚠️ {} 请求等待 {}s 无人处理，{}",
+                            tool, waited_secs, summary,
+                        );
+                        let eng = engine_for_hooks.lock().await;
+                        // 先落库再发送：IM 侧发送失败只会记日志，落库是这条通知
+                        // 唯一不依赖 sidecar 的留痕。
+                        let now = chrono::Utc::now().timestamp();
+                        eng.messages.insert(session_id, "agent", &notice, now).ok();
+                        eng.notify_platforms_unconditionally(agent_id, session_id, &notice).await;
+                        drop(eng);
+                        let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
+                            "session_id": session_id,
+                        }));
+                    }
                     let pi_event = matches!(&event,
                         HookEvent::PiSessionStart { .. } | HookEvent::PiSessionEnd { .. }
                         | HookEvent::PiInput { .. } | HookEvent::PiPreToolUse { .. }
@@ -472,6 +495,8 @@ pub fn run() {
             commands::set_auto_approve,
             commands::get_prevent_sleep,
             commands::set_prevent_sleep,
+            commands::get_clarify_timeout,
+            commands::set_clarify_timeout,
             commands::get_home_dir,
             commands::open_config_dir,
             commands::read_config_file,

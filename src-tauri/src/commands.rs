@@ -268,6 +268,22 @@ pub async fn set_prevent_sleep(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Read the effective clarification timeout, so the UI shows the clamped value
+/// the hook server will actually wait rather than whatever was typed.
+#[tauri::command]
+pub async fn get_clarify_timeout() -> Result<u64, String> {
+    Ok(crate::clarify_timeout::secs())
+}
+
+#[tauri::command]
+pub async fn set_clarify_timeout(secs: u64) -> Result<u64, String> {
+    crate::clarify_timeout::set_secs(secs);
+    let effective = crate::clarify_timeout::secs();
+    crate::config::set_clarify_timeout_secs(effective)?;
+    tracing::info!("Clarify timeout set to {}s (requested {}s)", effective, secs);
+    Ok(effective)
+}
+
 #[tauri::command]
 pub async fn start_feishu_register(app: AppHandle) -> Result<(), String> {
     let script = app.path().resource_dir()

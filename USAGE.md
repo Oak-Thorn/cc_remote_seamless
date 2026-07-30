@@ -37,6 +37,7 @@ Config file location: `~/.cc-remote/config.toml`
 ```toml
 [general]
 hook_port = 23399       # Hook server port (default: 23399)
+clarify_timeout_secs = 590   # 澄清/权限请求无人处理时的等待秒数（30–590，默认 590）
 
 [general.sounds]
 idle = "Glass"          # Sound on task complete

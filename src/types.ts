@@ -3,6 +3,8 @@ export interface SessionInfo {
   agent: string;
   state: "Idle" | "Busy" | "WaitingPermission";
   workingDir: string | null;
+  /** Stable, user-facing session number shown in /list and the widget. */
+  index: number;
 }
 
 export interface StoredMessage {

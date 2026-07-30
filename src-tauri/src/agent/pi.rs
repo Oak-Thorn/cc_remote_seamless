@@ -171,12 +171,15 @@ impl AgentConnector for PiConnector {
     }
 
     async fn discover_sessions(&self) -> Vec<SessionInfo> {
-        self.sessions.read().unwrap().values().map(|s| SessionInfo {
+        let mut result: Vec<SessionInfo> = self.sessions.read().unwrap().values().map(|s| SessionInfo {
             id: s.session_id.clone(),
             agent: "pi".to_string(),
             state: s.state.clone(),
             working_dir: s.working_dir.clone(),
-        }).collect()
+            index: crate::agent::index::index_for(&s.session_id),
+        }).collect();
+        result.sort_unstable_by_key(|s| s.index);
+        result
     }
 
     async fn inject_input(&self, session_id: &str, text: &str) -> Result<(), String> {
@@ -361,6 +364,34 @@ mod tests {
             }
             _ => panic!("expected StateChange, got {:?}", event),
         }
+    }
+
+    #[test]
+    fn discovered_sessions_are_sorted_by_index() {
+        // 序号先分配好，且与 HashMap 无关：交给 discover_sessions 现场分配的话序号
+        // 天然跟遍历顺序一致，删掉排序也照样升序。
+        let ids = ["pi-sort-d", "pi-sort-a", "pi-sort-c", "pi-sort-e", "pi-sort-b"];
+        for id in ids {
+            crate::agent::index::index_for(id);
+        }
+
+        let connector = PiConnector::new();
+        for id in ids {
+            connector.handle_hook_event(HookEvent::PiSessionStart {
+                session_id: id.into(), cwd: None, pid: None, inject_port: None,
+            });
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        // index_for 按调用顺序递增，所以 ids 本身就是期望的序号升序。
+        let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            got, ids,
+            "discover_sessions must return index-ascending; indices were {:?}",
+            sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
+        );
     }
 }
 

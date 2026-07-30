@@ -189,6 +189,63 @@ describe("useSettingsStore", () => {
     });
   });
 
+  describe("clarifyTimeout", () => {
+    it("defaults to 590 seconds before the backend answers", () => {
+      // 590s 是 CC hook timeout=600 允许的上限，也是后端默认值
+      const store = useSettingsStore();
+      expect(store.clarifyTimeout).toBe(590);
+    });
+
+    it("loads the value from the backend", async () => {
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockResolvedValueOnce(120);
+      const store = useSettingsStore();
+
+      await store.loadClarifyTimeout();
+
+      expect(invoke).toHaveBeenCalledWith("get_clarify_timeout");
+      expect(store.clarifyTimeout).toBe(120);
+    });
+
+    it("adopts the clamped value the backend returns", async () => {
+      // 后端把越界值钳制后回传；UI 必须显示实际生效的秒数
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockResolvedValueOnce(590);
+      const store = useSettingsStore();
+
+      await store.setClarifyTimeout(99999);
+
+      expect(invoke).toHaveBeenCalledWith("set_clarify_timeout", { secs: 99999 });
+      expect(store.clarifyTimeout).toBe(590);
+    });
+
+    it("reverts when the backend rejects the change", async () => {
+      // 显示 30s 而实际等 590s 会让用户误判 Agent 卡住了。
+      // 设置到非默认值再拒绝来验证真的恢复了，而非巧合默认值相同。
+      const store = useSettingsStore();
+      vi.mocked(invoke).mockClear();
+
+      // Set to a non-default value and await the successful update
+      vi.mocked(invoke).mockResolvedValueOnce(120);
+      await store.setClarifyTimeout(120);
+      expect(store.clarifyTimeout).toBe(120);
+
+      // Now reject and verify it reverts to the previous value, not 60 and not the default
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("config read-only"));
+      await store.setClarifyTimeout(60);
+      expect(store.clarifyTimeout).toBe(120);
+    });
+
+    it("does not write to localStorage", async () => {
+      // 后端持久化到 config.toml；第二份副本只会和实际行为不一致
+      const store = useSettingsStore();
+      vi.mocked(invoke).mockClear();
+      vi.mocked(invoke).mockResolvedValueOnce(60);
+      await store.setClarifyTimeout(60);
+      expect(localStorage.getItem("clarifyTimeout")).toBeNull();
+    });
+  });
+
   describe("setIdleSound", () => {
     it("updates the ref value", () => {
       const store = useSettingsStore();

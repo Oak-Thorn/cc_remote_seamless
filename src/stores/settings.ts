@@ -4,6 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type FloatingIcon = string;
 
+/** Shortest clarification timeout the backend accepts, in seconds. */
+export const CLARIFY_TIMEOUT_MIN = 30;
+/** Longest clarification timeout, bounded by Claude Code's 600s hook timeout. */
+export const CLARIFY_TIMEOUT_MAX = 590;
+/** Backend default: as long as the hook ceiling allows (~10 minutes). */
+export const CLARIFY_TIMEOUT_DEFAULT = 590;
+
 /** Sound file discovered in the resources directory. */
 export interface SoundInfo {
   name: string;
@@ -28,6 +35,7 @@ export const useSettingsStore = defineStore("settings", () => {
   // config.toml and acts on them at startup, so a second copy here could only
   // ever disagree with what the app is actually doing.
   const preventSleep = ref<boolean>(true);
+  const clarifyTimeout = ref<number>(CLARIFY_TIMEOUT_DEFAULT);
   const availableSounds = ref<SoundInfo[]>([]);
   const soundsLoaded = ref(false);
 
@@ -131,6 +139,29 @@ export const useSettingsStore = defineStore("settings", () => {
     }
   }
 
+  /** Read the persisted clarification timeout from the backend. */
+  async function loadClarifyTimeout() {
+    try {
+      clarifyTimeout.value = await invoke<number>("get_clarify_timeout");
+    } catch {
+      // Leave the default in place; the backend is the source of truth.
+    }
+  }
+
+  /**
+   * Persist the clarification timeout, adopting the clamped value the backend
+   * reports back. Showing 30s while the hooks actually wait 590s would make the
+   * user think the Agent had hung.
+   */
+  async function setClarifyTimeout(secs: number) {
+    const previous = clarifyTimeout.value;
+    try {
+      clarifyTimeout.value = await invoke<number>("set_clarify_timeout", { secs });
+    } catch {
+      clarifyTimeout.value = previous;
+    }
+  }
+
   return {
     floatingIcon, setFloatingIcon,
     idleSound, setIdleSound,
@@ -138,6 +169,7 @@ export const useSettingsStore = defineStore("settings", () => {
     logToFile, loadLogToFile, setLogToFile,
     autoApprove, setAutoApprove, syncAutoApprove,
     preventSleep, loadPreventSleep, setPreventSleep,
+    clarifyTimeout, loadClarifyTimeout, setClarifyTimeout,
     availableSounds, soundsLoaded, loadAvailableSounds, reloadSounds,
   };
 });
