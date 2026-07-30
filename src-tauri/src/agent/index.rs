@@ -60,25 +60,24 @@ mod tests {
 
     #[test]
     fn concurrent_access_preserves_invariants() {
-        // This is a global mutable registry accessed from async contexts.
-        // Ensures that concurrent callers get consistent results and never
-        // collide on index assignment: same session always maps to one number,
-        // and distinct sessions never get the same number.
-        let num_threads = 4;
-        let ids_per_thread = 3;
+        // Regression test: multiple threads racing on the SAME session id must all
+        // receive one identical number. A narrowed lock scope (e.g., lock-free read
+        // before insert) would allow two threads to assign different numbers to one
+        // session — this test catches that breakage by racing all threads on shared ids.
+        const NUM_THREADS: usize = 4;
+        const NUM_SHARED_SESSIONS: usize = 3;
 
         std::thread::scope(|s| {
             let mut handles = vec![];
-            for t in 0..num_threads {
+
+            // All threads race on the same shared session ids
+            for _t in 0..NUM_THREADS {
                 let handle = s.spawn(move || {
                     let mut results = vec![];
-                    for i in 0..ids_per_thread {
-                        let sid = format!("concurrent-t{}-s{}", t, i);
-                        // Call twice per session to verify idempotence
-                        let first = index_for(&sid);
-                        let second = index_for(&sid);
-                        assert_eq!(first, second, "same session must always get same index");
-                        results.push((sid, first));
+                    for s in 0..NUM_SHARED_SESSIONS {
+                        let sid = format!("concurrent-shared-s{}", s);
+                        let idx = index_for(&sid);
+                        results.push((sid, idx));
                     }
                     results
                 });
@@ -86,15 +85,49 @@ mod tests {
             }
 
             let all_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-            let mut seen_indices = std::collections::HashSet::new();
-            for thread_results in all_results {
-                for (_sid, idx) in thread_results {
-                    assert!(
-                        seen_indices.insert(idx),
-                        "index {} assigned twice, collision detected",
-                        idx
+
+            // All threads calling index_for on same session id must get same number
+            for s in 0..NUM_SHARED_SESSIONS {
+                let sid = format!("concurrent-shared-s{}", s);
+                let mut indices = vec![];
+                for thread_results in &all_results {
+                    for (sess_id, idx) in thread_results {
+                        if sess_id == &sid {
+                            indices.push(*idx);
+                        }
+                    }
+                }
+                assert_eq!(
+                    indices.len(),
+                    NUM_THREADS,
+                    "all threads should have called index_for on session {}",
+                    sid
+                );
+                // All collected indices for this session must be identical
+                let first = indices[0];
+                for idx in &indices[1..] {
+                    assert_eq!(
+                        *idx, first,
+                        "all threads must get same index for {}: got {} and {}",
+                        sid, first, idx
                     );
                 }
+            }
+
+            // Distinct sessions never get the same number: collect one index per session
+            let mut session_indices = std::collections::HashMap::new();
+            for thread_results in all_results {
+                for (sid, idx) in thread_results {
+                    session_indices.insert(sid, idx);
+                }
+            }
+            let mut seen_indices = std::collections::HashSet::new();
+            for (_sid, idx) in session_indices {
+                assert!(
+                    seen_indices.insert(idx),
+                    "index {} assigned to multiple distinct sessions, collision detected",
+                    idx
+                );
             }
         });
     }
