@@ -496,4 +496,21 @@ mod tests {
         assert!(reply.starts_with("❌"), "写盘失败必须回报: {}", reply);
         assert!(reply.contains("重发"), "要告诉用户下一步: {}", reply);
     }
+
+    #[tokio::test]
+    async fn empty_args_returns_usage_and_does_not_create_the_file() {
+        // Catches: spec requires empty args to reply with usage AND not write the
+        // file. The "not write" half was untested; a future refactor that moved the
+        // is_empty check after the path-open call would pass all prior tests but
+        // create an empty file (or truncate whatever was there).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        let bindings = Arc::new(BindingStore::new());
+        let agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+
+        let reply = reply_of(record_to("", "chat_1", &bindings, &agents, &path).await);
+
+        assert!(reply.contains("/r"), "空参数应返回用法提示: {}", reply);
+        assert!(!path.exists(), "空参数不应创建文件");
+    }
 }
