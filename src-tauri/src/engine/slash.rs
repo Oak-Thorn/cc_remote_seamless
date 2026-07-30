@@ -757,6 +757,41 @@ mod tests {
             assert!(bindings.is_pinned("chat-pin"));
         });
     }
+
+    #[test]
+    fn switch_by_id_prefix_binds_matching_session() {
+        // Exercises the fallback loop in resolve_session: deleting lines 151-157
+        // would make /switch and /pin both return "Session not found" for any
+        // non-numeric argument, breaking /switch abc123 and /pin abc123 together.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let connector = Arc::new(crate::ClaudeCodeConnector::new("/tmp"));
+            // Session id starts with "faedc0" — no numeric parse, so the
+            // index path returns None and the fallback must match by prefix.
+            connector.handle_hook_event(crate::hook::server::HookEvent::PromptSubmit {
+                session_id: "faedc0-prefix-target".into(),
+                prompt: None,
+                cwd: Some("/tmp/prefix_proj".into()),
+            });
+            let agents: HashMap<String, Arc<dyn AgentConnector>> =
+                HashMap::from([("claude-code".to_string(), connector.clone() as Arc<dyn AgentConnector>)]);
+
+            let bindings = Arc::new(BindingStore::new());
+            // "faedc0" is not parseable as a number, so this must go through the fallback.
+            let result = switch("faedc0", "chat-sw", &bindings, &agents).await;
+
+            match result {
+                SlashResult::Reply(text) => assert!(
+                    text.contains("faedc0"),
+                    "reply should name the targeted session: {}",
+                    text,
+                ),
+                _ => panic!("expected Reply"),
+            }
+            let binding = bindings.get("chat-sw").expect("chat should be bound");
+            assert_eq!(binding.session_id, "faedc0-prefix-target");
+        });
+    }
 }
 
 async fn clear_input(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
