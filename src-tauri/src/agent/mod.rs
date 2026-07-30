@@ -35,5 +35,6 @@ pub trait AgentConnector: Send + Sync {
     fn rediscover(&self) {}
 }
 
+pub mod index;
 pub mod claude_code;
 pub mod pi;
