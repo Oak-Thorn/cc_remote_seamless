@@ -16,6 +16,21 @@ pub enum SlashResult {
     Noop,
 }
 
+/// Split a slash message into command and argument.
+///
+/// Splits on the first *whitespace*, not the first space: a message typed on a
+/// phone routinely puts the argument on its own line (`/r\n<idea>`), and
+/// splitting on a space alone parsed that as the command `/r\n<first word>`,
+/// which fell through to "Unknown command". Interior newlines survive — for
+/// `/r` they are part of the content.
+fn split_command(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text.find(char::is_whitespace) {
+        Some(i) => (&text[..i], text[i..].trim()),
+        None => (text, ""),
+    }
+}
+
 pub async fn execute(
     text: &str,
     chat_id: &str,
@@ -24,11 +39,7 @@ pub async fn execute(
     permission_waiters: &PermissionWaiters,
     _messages: &Arc<MessageStore>,
 ) -> SlashResult {
-    let text = text.trim();
-    let (cmd, args) = match text.find(' ') {
-        Some(i) => (&text[..i], text[i+1..].trim()),
-        None => (text, ""),
-    };
+    let (cmd, args) = split_command(text);
     let cmd_lower = cmd.to_lowercase();
 
     match cmd_lower.as_str() {
@@ -756,6 +767,45 @@ mod tests {
             assert_eq!(binding.session_id, "pin-by-number-target");
             assert!(bindings.is_pinned("chat-pin"));
         });
+    }
+
+    #[test]
+    fn command_split_handles_a_newline_after_the_command() {
+        // 手机端写长文必然换行。按空格切分时首个空格落在正文里，
+        // 命令会被解析成 "/r\n把"，直接回 Unknown command。
+        let (cmd, args) = split_command("/r\n把 session 列表改成可拖拽排序");
+        assert_eq!(cmd, "/r");
+        assert_eq!(args, "把 session 列表改成可拖拽排序");
+    }
+
+    #[test]
+    fn command_split_preserves_interior_newlines() {
+        // 多段灵感的换行是内容的一部分，不能被吃掉。
+        let (cmd, args) = split_command("/r 第一行\n第二行\n第三行");
+        assert_eq!(cmd, "/r");
+        assert_eq!(args, "第一行\n第二行\n第三行");
+    }
+
+    #[test]
+    fn command_split_still_handles_a_plain_space() {
+        let (cmd, args) = split_command("/switch 3");
+        assert_eq!(cmd, "/switch");
+        assert_eq!(args, "3");
+    }
+
+    #[test]
+    fn command_split_handles_a_bare_command() {
+        let (cmd, args) = split_command("/list");
+        assert_eq!(cmd, "/list");
+        assert_eq!(args, "");
+    }
+
+    #[test]
+    fn command_split_handles_a_tab_separator() {
+        // 输入法可能插入制表符；空白就是空白。
+        let (cmd, args) = split_command("/r\t灵感内容");
+        assert_eq!(cmd, "/r");
+        assert_eq!(args, "灵感内容");
     }
 
     #[test]
