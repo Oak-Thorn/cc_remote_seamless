@@ -56,22 +56,51 @@ pub(crate) fn format_entry(
 ///
 /// Entries are separated by a blank line. Errors are returned rather than
 /// logged: an idea the user believes was saved but was not is invisible.
+///
+/// This file is edited by hand (it is a notes file), so we read the actual
+/// last byte rather than inferring a trailing newline from the file length:
+/// a hand edit that drops the final `\n` must still produce a blank line
+/// between entries, not a merged heading.
 pub(crate) fn append(path: &Path, entry: &str) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录 {} 失败: {}", parent.display(), e))?;
     }
-    let existing = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+
+    // Determine what prefix is needed before `entry`:
+    //   - empty file (or new file): none
+    //   - file ends in `\n`: one extra `\n` to produce a blank line
+    //   - file does not end in `\n`: `\n\n` to close the previous line and blank
+    let prefix: &str = {
+        // Open for read to inspect the last byte, then fall through to the
+        // append open below.
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Err(_) => "",  // file does not yet exist
+            Ok(mut f) => {
+                let len = f.seek(SeekFrom::End(0))
+                    .map_err(|e| format!("定位 {} 失败: {}", path.display(), e))?;
+                if len == 0 {
+                    ""
+                } else {
+                    f.seek(SeekFrom::End(-1))
+                        .map_err(|e| format!("定位 {} 失败: {}", path.display(), e))?;
+                    let mut buf = [0u8; 1];
+                    f.read_exact(&mut buf)
+                        .map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+                    if buf[0] == b'\n' { "\n" } else { "\n\n" }
+                }
+            }
+        }
+    };
+
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("打开 {} 失败: {}", path.display(), e))?;
-    let payload = if existing {
-        format!("\n{}", entry)
-    } else {
-        entry.to_string()
-    };
+    let payload = format!("{}{}", prefix, entry);
     file.write_all(payload.as_bytes())
         .map_err(|e| format!("写入 {} 失败: {}", path.display(), e))
 }
