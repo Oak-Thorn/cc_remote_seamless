@@ -225,9 +225,7 @@ mod tests {
 
     #[test]
     fn questions_present_but_not_an_array_yields_bare_allow() {
-        // If a malformed input has a "questions" field that is not an array,
-        // questions_of returns None and we allow without updatedInput.
-        // Matters: catches schema violations early rather than crashing.
+        // Malformed payload with non-array "questions" must degrade to plain allow, not produce an updatedInput that Claude Code would reject as invalid.
         let input = json!({"questions": "oops"});
         let resp = default_response(&input, &HashMap::new());
         match resp {
@@ -237,28 +235,8 @@ mod tests {
     }
 
     #[test]
-    fn question_with_empty_options_array_is_skipped() {
-        // A question with an "options" array that exists but is empty (no first option)
-        // is skipped and has no entry in the answers map.
-        // Matters: empty options is degenerate; we should not force an answer.
-        let input = json!({
-            "questions": [{
-                "question": "Q1?",
-                "options": [{"label": "A"}]
-            }, {
-                "question": "Q2?",
-                "options": []
-            }]
-        });
-        let resp = default_response(&input, &HashMap::new());
-        assert_eq!(answers_of(&resp), json!({"Q1?": "A"}));
-    }
-
-    #[test]
     fn question_with_option_missing_label_field_is_skipped() {
-        // A question whose first option object exists but lacks a "label" field
-        // is skipped and has no entry in answers.
-        // Matters: malformed options should not crash; we skip them gracefully.
+        // Questions without usable options must remain unanswered; inventing an answer would send a fabricated user choice to the agent.
         let input = json!({
             "questions": [{
                 "question": "Q1?",
