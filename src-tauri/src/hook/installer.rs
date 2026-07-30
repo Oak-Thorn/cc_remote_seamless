@@ -141,7 +141,7 @@ fn desired_hooks(base_url: &str) -> Vec<(&'static str, Value)> {
         ("SubagentStart", entry("/hook/subagent_start", None)),
         ("SubagentStop", entry("/hook/subagent_stop", None)),
         ("Notification", entry("/hook/notification", None)),
-        ("Elicitation", entry("/hook/elicitation", None)),
+        ("Elicitation", entry("/hook/elicitation", Some(600))),
         ("PreCompact", entry("/hook/pre_compact", None)),
         ("PostCompact", entry("/hook/post_compact", None)),
         ("PermissionRequest", entry("/permission", Some(600))),
@@ -289,5 +289,38 @@ mod tests {
             .collect();
         assert!(cmds.iter().any(|c| c.contains("echo third-party")));
         assert!(cmds.iter().any(|c| c.contains("curl")));
+    }
+
+    #[test]
+    fn clarifying_hooks_get_a_ten_minute_timeout() {
+        // Elicitation 少了 timeout 时，CC 用默认 60s 就掐断连接，我们等 590s
+        // 完全无效。用户手改过 settings.json，但我们每次启动都按 _owner 重建
+        // 该条目，所以必须在这里生成 timeout。
+        let out = apply(json!({}), 23399).unwrap();
+        for event in ["PermissionRequest", "Elicitation"] {
+            let entry = out
+                .pointer(&format!("/hooks/{}/0", event))
+                .unwrap_or_else(|| panic!("{} entry missing", event));
+            assert_eq!(
+                entry.pointer("/hooks/0/timeout").and_then(|v| v.as_u64()),
+                Some(600),
+                "{} must carry timeout=600",
+                event
+            );
+        }
+    }
+
+    #[test]
+    fn fire_and_forget_hooks_carry_no_timeout() {
+        // 只有会等人的两个 hook 需要长超时；其余保持 CC 默认
+        let out = apply(json!({}), 23399).unwrap();
+        for event in ["SessionStart", "Stop", "PreToolUse", "Notification"] {
+            let entry = out.pointer(&format!("/hooks/{}/0", event)).unwrap();
+            assert!(
+                entry.pointer("/hooks/0/timeout").is_none(),
+                "{} should not set a timeout",
+                event
+            );
+        }
     }
 }

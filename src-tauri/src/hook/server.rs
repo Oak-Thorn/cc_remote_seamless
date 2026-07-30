@@ -38,6 +38,11 @@ pub enum HookEvent {
     PreCompact { session_id: String, cwd: Option<String> },
     PostCompact { session_id: String, cwd: Option<String> },
     PermissionRequest { session_id: String, tool: String, input: String, cwd: Option<String>, request_id: String },
+    /// A clarification request nobody answered in time, already resolved with
+    /// its default. Emitted so the decision can be announced over IM instead of
+    /// silently letting a Bash or Write through. `agent_id` is stamped by the
+    /// handler that timed out, since the payload itself carries no agent field.
+    PermissionTimedOut { session_id: String, agent_id: &'static str, tool: String, summary: String },
     PiSessionStart { session_id: String, cwd: Option<String>, pid: Option<i32>, inject_port: Option<u16> },
     PiSessionEnd { session_id: String },
     PiInput { session_id: String, text: String, cwd: Option<String> },
@@ -127,8 +132,9 @@ struct HookState {
 /// the connection and axum drops this handler future. Without this guard the
 /// `tx` waiter would linger in the map, so the popup coordinator would keep
 /// `waiter_pending == true` and never dismiss the now-orphaned popup (until the
-/// 590s timeout). Dropping while still `armed` removes the waiter so the
-/// coordinator sees `!waiter_pending` and dismisses the popup on its next tick.
+/// configured clarify timeout). Dropping while still `armed` removes the waiter
+/// so the coordinator sees `!waiter_pending` and dismisses the popup on its next
+/// tick.
 struct WaiterCleanup {
     waiters: PermissionWaiters,
     request_id: String,
@@ -160,6 +166,40 @@ impl Drop for WaiterCleanup {
             }
         });
     }
+}
+
+/// Resolve a timed-out waiter with its default answer and announce it.
+///
+/// Takes the entry out of the map first: the default depends on the request's
+/// own `input` and on any answers already collected over IM, both of which live
+/// in the entry the old code discarded before building its response.
+async fn resolve_by_timeout(
+    state: &Arc<HookState>,
+    request_id: &str,
+    tool: &str,
+    session_id: &str,
+    agent_id: &'static str,
+) -> PermissionResponse {
+    let entry = state.permission_waiters.lock().await.remove(request_id);
+    let (response, summary) = match entry {
+        Some(e) => (
+            crate::hook::timeout_default::default_response(&e.input, &e.pending_answers),
+            crate::hook::timeout_default::describe(&e.input),
+        ),
+        // Already gone (resolved or abandoned); still answer CC so it unblocks.
+        None => (PermissionResponse::allow(), "已按默认放行".to_string()),
+    };
+    tracing::warn!(
+        "Request timed out after {}s: tool={} id={} — {}",
+        crate::clarify_timeout::secs(), tool, request_id, summary,
+    );
+    let _ = state.tx.send(HookEvent::PermissionTimedOut {
+        session_id: session_id.to_string(),
+        agent_id,
+        tool: tool.to_string(),
+        summary,
+    });
+    response
 }
 
 pub async fn start_hook_server(port: u16, tx: HookEventSender, permission_waiters: PermissionWaiters) -> Result<(), String> {
@@ -379,15 +419,15 @@ async fn handle_elicitation(
 
     info!("Elicitation waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
         }
         _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            response
         }
     };
     Json(PermissionHookOutput {
@@ -447,7 +487,7 @@ async fn handle_permission(
     let mut cleanup = WaiterCleanup::new(state.permission_waiters.clone(), request_id.clone());
 
     let _ = state.tx.send(HookEvent::PermissionRequest {
-        session_id,
+        session_id: session_id.clone(),
         tool: tool.clone(),
         input,
         cwd,
@@ -456,16 +496,16 @@ async fn handle_permission(
 
     info!("Permission request waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
         Ok(Ok(response)) => {
             // respond_permission already removed the entry.
             cleanup.disarm();
             response
         }
         _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            response
         }
     };
     Json(PermissionHookOutput {
@@ -555,22 +595,22 @@ async fn handle_pi_permission(
     let mut cleanup = WaiterCleanup::new(state.permission_waiters.clone(), request_id.clone());
 
     let _ = state.tx.send(HookEvent::PiPermissionRequest {
-        session_id,
+        session_id: session_id.clone(),
         tool: tool.clone(),
         input,
         cwd,
         request_id: request_id.clone(),
     });
 
-    let decision = match tokio::time::timeout(std::time::Duration::from_secs(590), rx).await {
+    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
         }
         _ => {
-            state.permission_waiters.lock().await.remove(&request_id);
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "pi").await;
             cleanup.disarm();
-            PermissionResponse::deny("Timeout")
+            response
         }
     };
     Json(decision)
