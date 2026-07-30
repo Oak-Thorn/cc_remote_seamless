@@ -20,8 +20,14 @@
 | `POST /pi/permission` | 590s | 不经 settings.json（Pi extension 直连） | 590s |
 
 结论：Elicitation 路径上我们等 590s 是无效的 —— Claude Code 在 60s 就掐断连接，
-`WaiterCleanup` 随即回收 waiter。所以"超时改成 10 分钟"对 Elicitation 是**修 bug**
-（补 hook timeout），对 PermissionRequest 是**改成可配置**。
+`WaiterCleanup` 随即回收 waiter。所以"超时改成 10 分钟"对 Elicitation 是**修 hook 配置**，
+对 PermissionRequest 是**改成可配置**。
+
+用户已手动在 `~/.claude/settings.json` 的 Elicitation 条目上加了 `"timeout": 600`。
+但该条目带 `_owner: "cc-remote-seamless"` 标记，而 `install_claude_hooks` 在每次启动时
+按 `_owner` 删除并用 `desired_hooks()` 重建 —— 重建出的条目不含 `timeout`。
+因此**下次启动会把手改抹掉**，installer 必须同步修正。
+（同事件下 Clawd on Desk 的条目无 `_owner`、命令中也不含 `127.0.0.1:23399`，会被保留。）
 
 ## 需求与决策
 
@@ -126,7 +132,11 @@ Dir: /Volumes/green/project/cc_remote_seamless
 ### 修复 Elicitation 的 hook timeout
 
 `hook/installer.rs:144` 的 `Elicitation` 条目从 `entry(..., None)` 改为 `entry(..., Some(600))`，
-与 `PermissionRequest` 一致。不改则本项配置对 Elicitation 无效。
+与 `PermissionRequest` 一致。
+
+用户已手动在 settings.json 中加了 `"timeout": 600`，但那个条目带 `_owner: "cc-remote-seamless"`，
+`install_claude_hooks` 每次启动都会按 `_owner` 删除重建，重建出的条目不含 `timeout` —— 手改会被抹掉。
+所以这处 installer 修改是必须的，不是可选优化。
 
 ### 超时默认回复
 
