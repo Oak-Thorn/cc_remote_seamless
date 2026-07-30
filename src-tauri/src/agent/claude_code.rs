@@ -352,12 +352,16 @@ impl AgentConnector for ClaudeCodeConnector {
 
     async fn discover_sessions(&self) -> Vec<SessionInfo> {
         let sessions = self.sessions.read().unwrap();
-        let result: Vec<SessionInfo> = sessions.values().map(|conn| SessionInfo {
+        let mut result: Vec<SessionInfo> = sessions.values().map(|conn| SessionInfo {
             id: conn.session_id.clone(),
             agent: "claude-code".to_string(),
             state: conn.state.clone(),
             working_dir: conn.working_dir.clone(),
+            index: crate::agent::index::index_for(&conn.session_id),
         }).collect();
+        // HashMap iteration order varies per call; callers (and the user's last
+        // `/list`) need a stable order, so sort by the user-facing number.
+        result.sort_unstable_by_key(|s| s.index);
         tracing::debug!("discover_sessions() returning {} sessions: {:?}", result.len(), result.iter().map(|s| &s.id).collect::<Vec<_>>());
         result
     }
@@ -631,5 +635,43 @@ mod tests {
             }
             _ => panic!("wrong event"),
         }
+    }
+
+    #[test]
+    fn discovered_sessions_carry_a_stable_index() {
+        let connector = ClaudeCodeConnector::new("/tmp");
+        connector.handle_hook_event(HookEvent::PromptSubmit {
+            session_id: "idx-s1".into(),
+            prompt: None,
+            cwd: None,
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let first = rt.block_on(connector.discover_sessions());
+        let second = rt.block_on(connector.discover_sessions());
+
+        assert_eq!(first[0].index, second[0].index, "index must not change between calls");
+        assert!(first[0].index >= 1, "indices are 1-based");
+    }
+
+    #[test]
+    fn discovered_sessions_are_sorted_by_index() {
+        // HashMap 遍历顺序每次都可能不同；用户手上的 /list 必须稳定
+        let connector = ClaudeCodeConnector::new("/tmp");
+        for id in ["sort-a", "sort-b", "sort-c", "sort-d"] {
+            connector.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: id.into(),
+                prompt: None,
+                cwd: None,
+            });
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        let indices: Vec<u32> = sessions.iter().map(|s| s.index).collect();
+        let mut expected = indices.clone();
+        expected.sort_unstable();
+        assert_eq!(indices, expected, "discover_sessions must return index-ascending");
     }
 }

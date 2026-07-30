@@ -171,12 +171,15 @@ impl AgentConnector for PiConnector {
     }
 
     async fn discover_sessions(&self) -> Vec<SessionInfo> {
-        self.sessions.read().unwrap().values().map(|s| SessionInfo {
+        let mut result: Vec<SessionInfo> = self.sessions.read().unwrap().values().map(|s| SessionInfo {
             id: s.session_id.clone(),
             agent: "pi".to_string(),
             state: s.state.clone(),
             working_dir: s.working_dir.clone(),
-        }).collect()
+            index: crate::agent::index::index_for(&s.session_id),
+        }).collect();
+        result.sort_unstable_by_key(|s| s.index);
+        result
     }
 
     async fn inject_input(&self, session_id: &str, text: &str) -> Result<(), String> {
