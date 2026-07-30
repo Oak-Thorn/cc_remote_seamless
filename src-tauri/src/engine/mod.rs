@@ -124,6 +124,31 @@ impl Engine {
         }
     }
 
+    /// Send a notice to every platform configured for `agent_id`, ignoring the
+    /// live chat binding. Timeout notices exist so the user can see, in IM
+    /// history, what got auto-approved while they were away — but the active
+    /// binding drifts continuously (any session sharing the agent rebinds it
+    /// on PromptSubmit/PermissionRequest/Stop/Elicitation/PiInput/etc.), so by
+    /// the time a 30-590s wait elapses the binding has very likely moved on,
+    /// and a session that was never bound fails the same way. Gating on the
+    /// binding here would silently drop the exact notice this feature exists
+    /// to guarantee. The session_label prefix still tells the user which
+    /// session it refers to, so an unconditional send stays unambiguous.
+    pub async fn notify_platforms_unconditionally(&self, agent_id: &str, session_id: &str, text: &str) {
+        let platform_ids = self.platforms_for_agent(agent_id);
+        let labeled = format!("[{}]\n{}", self.session_label(session_id).await, text);
+        for pid in platform_ids {
+            if let Some(platform) = self.platforms.get(pid) {
+                if let Some(chat_id) = self.platform_chat_ids.get(pid) {
+                    tracing::info!("Notifying platform={} chat_id={} unconditionally (app->im)", pid, chat_id);
+                    if let Err(e) = platform.send_text(chat_id, &labeled).await {
+                        warn!("Notify {} failed: {}", pid, e);
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn forward_card_to_platforms(&self, agent_id: &str, session_id: &str, card: serde_json::Value) {
         let platform_ids = self.platforms_for_agent(agent_id);
         for pid in platform_ids {
@@ -336,6 +361,31 @@ mod tests {
     use crate::ClaudeCodeConnector;
     use crate::PiConnector;
     use crate::hook::server::HookEvent;
+    use crate::platform::{IMPlatform, MessageSender};
+    use std::sync::Mutex as StdMutex;
+
+    /// Minimal `IMPlatform` test double that records `send_text` calls instead
+    /// of talking to a real chat backend.
+    struct RecordingPlatform {
+        id: String,
+        sent: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IMPlatform for RecordingPlatform {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        async fn connect(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, chat_id: &str, text: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push((chat_id.to_string(), text.to_string()));
+            Ok(())
+        }
+        fn subscribe(&self, _sender: MessageSender) {}
+        async fn disconnect(&self) {}
+    }
 
     #[test]
     fn get_sessions_returns_all_sessions_sorted_by_index() {
@@ -414,6 +464,62 @@ mod tests {
                 "expected sessions from both agents, got {:?}",
                 agents
             );
+        });
+    }
+
+    #[test]
+    fn notify_platforms_unconditionally_delivers_even_when_binding_points_elsewhere() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+
+            let claude_code = Arc::new(ClaudeCodeConnector::new("/tmp"));
+            engine.register_agent(claude_code.clone());
+
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let platform = Arc::new(RecordingPlatform {
+                id: "feishu".to_string(),
+                sent: sent.clone(),
+            });
+            engine.register_platform(platform.clone());
+            engine.set_platform_chat_id("feishu", "chat-1");
+            engine.set_agent_platforms(HashMap::from([
+                ("claude-code".to_string(), vec!["feishu".to_string()]),
+            ]));
+
+            // Create two sessions; bind the chat to a DIFFERENT session than
+            // the one that timed out, simulating binding drift during the wait.
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "timed-out-session".into(),
+                prompt: None,
+                cwd: None,
+            });
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "other-session".into(),
+                prompt: None,
+                cwd: None,
+            });
+            engine.bindings.bind("chat-1", "claude-code", "other-session");
+
+            engine.notify_platforms_unconditionally("claude-code", "timed-out-session", "timeout notice").await;
+
+            let calls = sent.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "notice must be delivered regardless of which session the binding currently points at; got {:?}",
+                calls
+            );
+            let (chat_id, text) = &calls[0];
+            assert_eq!(chat_id, "chat-1");
+            assert!(
+                text.contains("timed-out-session") || text.contains("timeout notice"),
+                "notice text should carry the session label and the notice body; got {:?}",
+                text
+            );
+            assert!(text.ends_with("timeout notice"), "notice text should end with the given body; got {:?}", text);
         });
     }
 }

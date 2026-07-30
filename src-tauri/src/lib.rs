@@ -373,7 +373,7 @@ pub fn run() {
                             tool, clarify_timeout::secs(), summary,
                         );
                         let eng = engine_for_hooks.lock().await;
-                        eng.forward_to_platforms(agent_id, session_id, &notice).await;
+                        eng.notify_platforms_unconditionally(agent_id, session_id, &notice).await;
                         drop(eng);
                     }
                     let pi_event = matches!(&event,
