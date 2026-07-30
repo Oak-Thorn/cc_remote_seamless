@@ -5,10 +5,16 @@
 //! desk. `/r` writes it to a single Markdown file with the time and — when the
 //! chat is bound to a session — the project it was thought up against.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Local};
+
+use crate::agent::AgentConnector;
+use super::router::BindingStore;
+use super::slash::SlashResult;
 
 /// Heading timestamp format. Local time, not UTC: this file is read by a human
 /// who would otherwise convert every entry in their head.
@@ -110,6 +116,69 @@ pub(crate) fn append(path: &Path, entry: &str) -> Result<(), String> {
 pub(crate) fn ideas_path() -> Option<PathBuf> {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().join(".cc-remote").join("ideas.md"))
+}
+
+const USAGE: &str = "用法: /r <需求灵感>，将带时间戳追加到 ideas.md";
+
+/// `/r <text>` — record an idea. Does not touch any agent session.
+pub(crate) async fn record(
+    args: &str,
+    chat_id: &str,
+    bindings: &Arc<BindingStore>,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+) -> SlashResult {
+    let Some(path) = ideas_path() else {
+        return SlashResult::Reply("❌ 记录失败：无法定位主目录，请重发".to_string());
+    };
+    record_to(args, chat_id, bindings, agents, &path).await
+}
+
+/// The testable half: same logic against an explicit path, so tests never write
+/// the user's real `~/.cc-remote/ideas.md`.
+pub(crate) async fn record_to(
+    args: &str,
+    chat_id: &str,
+    bindings: &Arc<BindingStore>,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+    path: &Path,
+) -> SlashResult {
+    if args.trim().is_empty() {
+        return SlashResult::Reply(USAGE.to_string());
+    }
+    let project = bound_project(chat_id, bindings, agents).await;
+    let entry = format_entry(Local::now(), project.as_deref(), args);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    match append(path, &entry) {
+        Ok(()) => SlashResult::Reply(format!("✅ 已记录 {}", name)),
+        Err(e) => SlashResult::Reply(format!("❌ 记录失败：{}，请重发", e)),
+    }
+}
+
+/// Project name of the session this chat is bound to, if it is still running.
+/// `None` covers all three "no context" cases — no binding, the agent is gone,
+/// the session ended — which are ordinary for `/r`, not errors.
+async fn bound_project(
+    chat_id: &str,
+    bindings: &Arc<BindingStore>,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+) -> Option<String> {
+    let binding = bindings.get(chat_id)?;
+    let agent = agents.get(&binding.agent_id)?;
+    let dir = agent
+        .discover_sessions()
+        .await
+        .into_iter()
+        .find(|s| s.id == binding.session_id)?
+        .working_dir?;
+    let trimmed = dir.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
 }
 
 #[cfg(test)]
@@ -295,5 +364,104 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "## t\n\n第一条\n"
         );
+    }
+
+    use crate::agent::AgentConnector;
+    use crate::agent::claude_code::ClaudeCodeConnector;
+    use crate::engine::router::BindingStore;
+    use crate::engine::slash::SlashResult;
+    use crate::hook::server::HookEvent;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn reply_of(result: SlashResult) -> String {
+        match result {
+            SlashResult::Reply(text) => text,
+            _ => panic!("/r 只应回复，不应注入或改绑定"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_args_replies_with_usage() {
+        let bindings = Arc::new(BindingStore::new());
+        let agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+
+        let reply = reply_of(record("", "chat_1", &bindings, &agents).await);
+
+        assert!(reply.contains("/r"), "用法提示要说明怎么用: {}", reply);
+    }
+
+    #[tokio::test]
+    async fn a_bound_session_puts_its_project_in_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        let connector = Arc::new(ClaudeCodeConnector::new("/tmp"));
+        connector.handle_hook_event(HookEvent::PromptSubmit {
+            session_id: "idea-sess".into(),
+            prompt: None,
+            cwd: Some("/Volumes/green/project/cc_remote_seamless".into()),
+        });
+        let mut agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+        agents.insert("claude-code".to_string(), connector);
+        let bindings = Arc::new(BindingStore::new());
+        bindings.bind("chat_1", "claude-code", "idea-sess");
+
+        let reply = reply_of(
+            record_to("多窗口时给会话上色", "chat_1", &bindings, &agents, &path).await,
+        );
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("· cc_remote_seamless"), "缺项目名:\n{}", saved);
+        assert!(saved.contains("多窗口时给会话上色"));
+        assert!(reply.contains("ideas.md"), "回执要带文件名: {}", reply);
+    }
+
+    #[tokio::test]
+    async fn no_binding_still_records_without_a_project() {
+        // /r 不要求先绑定会话，未绑定时只是少了项目名，不该失败。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        let bindings = Arc::new(BindingStore::new());
+        let agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+
+        let reply = reply_of(record_to("随手一想", "chat_1", &bindings, &agents, &path).await);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("随手一想"));
+        assert!(!saved.contains(" · "), "未绑定不该有项目名:\n{}", saved);
+        assert!(reply.starts_with("✅"), "应报告成功: {}", reply);
+    }
+
+    #[tokio::test]
+    async fn a_binding_whose_session_vanished_records_without_a_project() {
+        // 绑定还在但会话已退出：拿不到 working_dir，退化成只记时间。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        let connector = Arc::new(ClaudeCodeConnector::new("/tmp"));
+        let mut agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+        agents.insert("claude-code".to_string(), connector);
+        let bindings = Arc::new(BindingStore::new());
+        bindings.bind("chat_1", "claude-code", "gone-sess");
+
+        let reply = reply_of(record_to("灵感", "chat_1", &bindings, &agents, &path).await);
+
+        assert!(std::fs::read_to_string(&path).unwrap().contains("灵感"));
+        assert!(reply.starts_with("✅"));
+    }
+
+    #[tokio::test]
+    async fn a_write_failure_is_reported_not_swallowed() {
+        // 用户以为存下了、其实没存，是这条命令最坏的失败方式。
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let path = blocker.join("ideas.md");
+        let bindings = Arc::new(BindingStore::new());
+        let agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+
+        let reply = reply_of(record_to("会写失败的灵感", "chat_1", &bindings, &agents, &path).await);
+
+        assert!(reply.starts_with("❌"), "写盘失败必须回报: {}", reply);
+        assert!(reply.contains("重发"), "要告诉用户下一步: {}", reply);
     }
 }

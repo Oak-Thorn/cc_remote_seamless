@@ -25,6 +25,7 @@ When a user sends a message starting with `/` from an IM platform (Feishu or Tel
 | `/stop` | Stop current session | `/stop` |
 | `/radar` | Rediscover running agents, add missing sessions | `/radar` |
 | `/skill <query>` | Search available skills | `/skill debug` |
+| `/r <text>` | 记录需求灵感到 `~/.cc-remote/ideas.md`（带时间戳与项目名，不发给 agent） | `/r 给会话列表加拖拽排序` |
 | `/help` | Show command list | `/help` |
 
 ## Architecture

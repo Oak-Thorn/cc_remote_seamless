@@ -89,6 +89,7 @@ pub async fn execute(
         "/enter" => enter(chat_id, bindings, agents).await,
         "/stop" => stop_session(chat_id, bindings, agents).await,
         "/skill" => search_skills(args),
+        "/r" => super::ideas::record(args, chat_id, bindings, agents).await,
         "/radar" => radar(agents).await,
         _ => SlashResult::Reply(format!("Unknown command: {}", cmd)),
     }
@@ -342,6 +343,7 @@ const HELP_TEXT: &str = "\
 /unpin - Release pin, resume active drift
 /change [agent] - Switch agent (list if no arg)
 /skill <keyword> - Search skills by name/description
+/r <text> - 记录需求灵感到 ideas.md（不发给 agent）
 /mute - Mute output forwarding
 /unmute - Unmute output forwarding
 /full - Show last full output
