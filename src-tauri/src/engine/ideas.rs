@@ -22,11 +22,19 @@ const TIMESTAMP: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Render one entry, ending in exactly one newline.
 ///
-/// Any line in the body that starts with `## ` is indented one space: `## `
-/// is the entry-heading marker this file uses, so an unescaped interior line
-/// would be parsed as a new heading, splitting one idea into two. Lines that
-/// start with `#` or `###` are left alone — only `## ` triggers the escape,
-/// to avoid mangling ordinary Markdown the user wrote on purpose.
+/// Any line in the body that could be parsed as an ATX `##` heading is
+/// escaped with a leading backslash: `\## title`. A plain space-indent does
+/// not work because CommonMark allows up to 3 leading spaces before the
+/// `##` marker and still treats the line as a heading.
+///
+/// Patterns escaped (exactly two hashes, `##`):
+///   - `## text`       (space after hashes)
+///   - `##\ttext`      (tab after hashes)
+///   - ` ## text`      (1–3 leading spaces, space or tab after hashes)
+///
+/// Lines starting with `#` or `###` (or more) are left alone — only `##`
+/// is the entry-heading marker this file uses, so escaping others would
+/// mangle ordinary Markdown the user wrote on purpose.
 ///
 /// The output always ends in exactly one `\n`. `append` relies on this when
 /// deciding how many newlines to insert between entries.
@@ -41,14 +49,20 @@ pub(crate) fn format_entry(
         None => format!("## {}", stamp),
     };
     let body = text.trim();
-    // Escape every `## ` line, not just the first: a multi-line idea can have
-    // the marker anywhere, and the corruption (one idea read as two) is the
-    // same regardless of which line triggers it.
+    // Escape every line that CommonMark would parse as a ## heading:
+    // - optional leading spaces (0–3), then "##", then space or tab.
+    // A backslash before the first "#" truly stops heading parsing;
+    // a space-indent does not (≤3 spaces is still a valid ATX heading).
     let body = body
         .lines()
         .map(|line| {
-            if line.starts_with("## ") {
-                format!(" {}", line)
+            let trimmed = line.trim_start_matches(' ');
+            let leading = line.len() - trimmed.len();
+            // CommonMark: up to 3 leading spaces, then ## followed by space or tab.
+            if leading <= 3
+                && (trimmed.starts_with("## ") || trimmed.starts_with("##\t"))
+            {
+                format!("\\{}", line)
             } else {
                 line.to_string()
             }
@@ -227,9 +241,27 @@ mod tests {
     #[test]
     fn a_body_that_starts_with_a_heading_marker_cannot_forge_an_entry() {
         // 正文以 "## " 开头会被读成新条目标题，把一条灵感伪装成两条。
-        // 缩进一格即可，Markdown 渲染几乎不变，而结构不再被破坏。
+        // 反斜杠转义真正阻止 CommonMark 标题解析（空格缩进不行，≤3 空格仍是合法标题）。
         let entry = format_entry(at(2026, 7, 30, 9, 5, 0), None, "## 伪标题\n正文");
-        assert_eq!(entry, "## 2026-07-30 09:05:00\n\n ## 伪标题\n正文\n");
+        assert_eq!(entry, "## 2026-07-30 09:05:00\n\n\\## 伪标题\n正文\n");
+    }
+
+    #[test]
+    fn three_space_indented_heading_marker_is_escaped() {
+        // Catches: only `## ` at column 0 was escaped; CommonMark allows up to 3
+        // leading spaces before `##` and still parses it as a heading — so
+        // `   ## x` would slip through without this branch.
+        // Note: format_entry trims the outer body; an interior line keeps its spaces.
+        let entry = format_entry(at(2026, 7, 30, 9, 5, 0), None, "背景\n   ## x\n正文");
+        assert_eq!(entry, "## 2026-07-30 09:05:00\n\n背景\n\\   ## x\n正文\n");
+    }
+
+    #[test]
+    fn tab_after_hashes_is_also_escaped() {
+        // Catches: only `## ` (space) was matched; `##\t` is also a valid ATX
+        // heading in CommonMark and would be missed by a starts_with("## ") check.
+        let entry = format_entry(at(2026, 7, 30, 9, 5, 0), None, "##\ttab heading");
+        assert_eq!(entry, "## 2026-07-30 09:05:00\n\n\\##\ttab heading\n");
     }
 
     #[test]
@@ -298,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             entry,
-            "## 2026-07-30 09:05:00\n\n背景\n ## 一、现状\n正文\n"
+            "## 2026-07-30 09:05:00\n\n背景\n\\## 一、现状\n正文\n"
         );
     }
 
@@ -313,7 +345,7 @@ mod tests {
         );
         assert_eq!(
             entry,
-            "## 2026-07-30 09:05:00\n\n背景\n ## 一、现状\n中间\n ## 二、问题\n结论\n"
+            "## 2026-07-30 09:05:00\n\n背景\n\\## 一、现状\n中间\n\\## 二、问题\n结论\n"
         );
     }
 
@@ -328,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             entry,
-            "## 2026-07-30 09:05:00\n\n# 一级\n### 三级\n ## 二级\n"
+            "## 2026-07-30 09:05:00\n\n# 一级\n### 三级\n\\## 二级\n"
         );
     }
 
