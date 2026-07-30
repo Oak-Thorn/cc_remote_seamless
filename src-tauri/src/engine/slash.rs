@@ -844,6 +844,43 @@ mod tests {
             assert_eq!(binding.session_id, "faedc0-prefix-target");
         });
     }
+
+    #[test]
+    fn r_command_dispatches_to_ideas_and_returns_usage_on_empty_args() {
+        // Pins slash.rs line 92: deleting `"/r" => super::ideas::record(...)` from the
+        // dispatch match would let this test discover the missing branch — the whole
+        // "/r" feature can be silently removed and all other tests stay green.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let agents: HashMap<String, Arc<dyn AgentConnector>> = HashMap::new();
+            let bindings = Arc::new(BindingStore::new());
+            let waiters: crate::hook::server::PermissionWaiters =
+                Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let messages = Arc::new(
+                super::MessageStore::open_in_memory().expect("in-memory store"),
+            );
+
+            let result = execute("/r", "chat-1", &bindings, &agents, &waiters, &messages).await;
+
+            match result {
+                SlashResult::Reply(text) => {
+                    assert!(
+                        text.contains("/r"),
+                        "empty /r must return usage mentioning /r, got: {}",
+                        text
+                    );
+                    // "Unknown command: /r" also contains "/r"; distinguishing ensures
+                    // the test actually reaches ideas::record, not the fallback arm.
+                    assert!(
+                        !text.contains("Unknown command"),
+                        "empty /r must return the usage hint, not 'Unknown command', got: {}",
+                        text
+                    );
+                }
+                _ => panic!("expected Reply"),
+            }
+        });
+    }
 }
 
 async fn clear_input(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
