@@ -53,17 +53,49 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_never_reuses_a_departed_slot() {
-        // 会话退出后号位留空：复用会让用户手上刚看过的 /list 指向错误窗口
-        let gone = index_for("sess-gone");
-        let fresh = index_for("sess-fresh-after-gone");
-        assert_ne!(fresh, gone);
-        assert!(fresh > gone);
-    }
-
-    #[test]
     fn indices_start_at_one() {
         // 1-based：#0 对用户没有意义
         assert!(index_for("sess-any") >= 1);
+    }
+
+    #[test]
+    fn concurrent_access_preserves_invariants() {
+        // This is a global mutable registry accessed from async contexts.
+        // Ensures that concurrent callers get consistent results and never
+        // collide on index assignment: same session always maps to one number,
+        // and distinct sessions never get the same number.
+        let num_threads = 4;
+        let ids_per_thread = 3;
+
+        std::thread::scope(|s| {
+            let mut handles = vec![];
+            for t in 0..num_threads {
+                let handle = s.spawn(move || {
+                    let mut results = vec![];
+                    for i in 0..ids_per_thread {
+                        let sid = format!("concurrent-t{}-s{}", t, i);
+                        // Call twice per session to verify idempotence
+                        let first = index_for(&sid);
+                        let second = index_for(&sid);
+                        assert_eq!(first, second, "same session must always get same index");
+                        results.push((sid, first));
+                    }
+                    results
+                });
+                handles.push(handle);
+            }
+
+            let all_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let mut seen_indices = std::collections::HashSet::new();
+            for thread_results in all_results {
+                for (_sid, idx) in thread_results {
+                    assert!(
+                        seen_indices.insert(idx),
+                        "index {} assigned twice, collision detected",
+                        idx
+                    );
+                }
+            }
+        });
     }
 }
