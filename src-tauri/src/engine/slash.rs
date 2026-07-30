@@ -124,14 +124,26 @@ async fn switch(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents:
     if args.is_empty() {
         return SlashResult::Reply("Usage: /switch <序号> 或 /switch <session_id>".to_string());
     }
-    // A numeric argument means the session number shown by /list. Fall through
-    // to prefix matching when it hits nothing: session ids are hex, so `3f2a…`
-    // is both a plausible number and a plausible id prefix.
+    match resolve_session(args, agents).await {
+        Some(s) => bind_and_confirm(chat_id, &s, bindings),
+        None => SlashResult::Reply(format!("Session not found: {}", args)),
+    }
+}
+
+/// Resolve a user-typed session argument: the session number shown by `/list`
+/// first, then an id prefix. Session ids are hex, so `3f2a…` is both a plausible
+/// number and a plausible id prefix — hence the fallback rather than an either/or.
+/// `/switch` and `/pin` must agree here: now that digits mean session numbers,
+/// resolving them differently silently targets a different window.
+async fn resolve_session(
+    args: &str,
+    agents: &HashMap<String, Arc<dyn AgentConnector>>,
+) -> Option<crate::agent::SessionInfo> {
     if let Some(target) = parse_switch_target(args) {
         for agent in agents.values() {
             for s in agent.discover_sessions().await {
                 if s.index == target {
-                    return bind_and_confirm(chat_id, &s, bindings);
+                    return Some(s);
                 }
             }
         }
@@ -139,11 +151,11 @@ async fn switch(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents:
     for agent in agents.values() {
         for s in agent.discover_sessions().await {
             if s.id.starts_with(args) || s.id == args {
-                return bind_and_confirm(chat_id, &s, bindings);
+                return Some(s);
             }
         }
     }
-    SlashResult::Reply(format!("Session not found: {}", args))
+    None
 }
 
 /// Bind the chat to `session` and report it. Resets the drift baseline: an
@@ -164,22 +176,19 @@ fn bind_and_confirm(
 }
 
 /// `/pin` pins the chat's current binding so hook events stop drifting active
-/// away from it. `/pin <id>` first switches to the matching session, then pins.
+/// away from it. `/pin <序号>` / `/pin <id>` first switches to the matching
+/// session, then pins.
 async fn pin(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
-    // With an argument, resolve + bind to the target first (reusing switch).
+    // With an argument, resolve + bind to the target first (same rules as /switch).
     if !args.is_empty() {
-        for agent in agents.values() {
-            for s in agent.discover_sessions().await {
-                if s.id.starts_with(args) || s.id == args {
-                    bindings.bind(chat_id, &s.agent, &s.id);
-                    bindings.set_last_routed(chat_id, &s.id);
-                    bindings.set_pinned(chat_id, true);
-                    let label = super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref());
-                    return SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label));
-                }
-            }
-        }
-        return SlashResult::Reply(format!("Session not found: {}", args));
+        let Some(s) = resolve_session(args, agents).await else {
+            return SlashResult::Reply(format!("Session not found: {}", args));
+        };
+        bindings.bind(chat_id, &s.agent, &s.id);
+        bindings.set_last_routed(chat_id, &s.id);
+        bindings.set_pinned(chat_id, true);
+        let label = super::label::indexed_label(s.index, &s.id, s.working_dir.as_deref());
+        return SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label));
     }
 
     // No argument: pin whatever the chat is currently bound to.
@@ -318,7 +327,7 @@ const HELP_TEXT: &str = "\
 /status - Show current session state
 /list - List all active sessions
 /switch <序号|id> - Switch to session (序号见 /list)
-/pin [id] - Pin current (or <id>) session against active drift
+/pin [序号|id] - Pin current (or given) session against active drift
 /unpin - Release pin, resume active drift
 /change [agent] - Switch agent (list if no arg)
 /skill <keyword> - Search skills by name/description
@@ -711,6 +720,42 @@ mod tests {
         assert!(line.contains("<<idle>>"));
         assert!(line.contains("other_proj · #b7e912"));
         assert!(line.contains("/Users/x/other_proj"));
+    }
+
+    #[test]
+    fn pin_by_number_targets_the_session_with_that_index() {
+        // 本分支教会用户"数字就是会话序号"，/pin 3 必须和 /switch 3 指同一个窗口，
+        // 否则会静默绑定并固定到一个 id 以 3 开头的别的会话。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let connector = Arc::new(crate::ClaudeCodeConnector::new("/tmp"));
+            connector.handle_hook_event(crate::hook::server::HookEvent::PromptSubmit {
+                session_id: "pin-by-number-target".into(),
+                prompt: None,
+                cwd: Some("/tmp/pin_proj".into()),
+            });
+            let agents: HashMap<String, Arc<dyn AgentConnector>> =
+                HashMap::from([("claude-code".to_string(), connector.clone() as Arc<dyn AgentConnector>)]);
+            let target = connector.discover_sessions().await
+                .into_iter()
+                .find(|s| s.id == "pin-by-number-target")
+                .expect("session should be discoverable");
+
+            let bindings = Arc::new(BindingStore::new());
+            let result = pin(&target.index.to_string(), "chat-pin", &bindings, &agents).await;
+
+            match result {
+                SlashResult::Reply(text) => assert!(
+                    text.contains(&format!("#{}", target.index)),
+                    "reply should name the targeted session: {}",
+                    text
+                ),
+                _ => panic!("expected Reply"),
+            }
+            let binding = bindings.get("chat-pin").expect("chat should be bound");
+            assert_eq!(binding.session_id, "pin-by-number-target");
+            assert!(bindings.is_pinned("chat-pin"));
+        });
     }
 }
 
