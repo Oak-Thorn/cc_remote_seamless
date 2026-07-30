@@ -29,6 +29,11 @@ pub fn default_response(
     };
 
     let mut answers = serde_json::Map::new();
+    // Answers are keyed by question text. This assumes each question's text is
+    // unique within the prompt; if two questions share the same text, the second
+    // answer overwrites the first. This constraint is inherited from
+    // PermissionWaiterEntry.pending_answers and engine/slash.rs's answer_question,
+    // which key answers the same way, so it is a system-wide property.
     for q in questions {
         let Some(text) = q.get("question").and_then(|v| v.as_str()) else {
             continue;
@@ -63,11 +68,12 @@ pub fn describe(input: &Value) -> String {
 }
 
 /// The non-empty `questions` array, if this input is AskUserQuestion-shaped.
-fn questions_of(input: &Value) -> Option<&Vec<Value>> {
+fn questions_of(input: &Value) -> Option<&[Value]> {
     input
         .get("questions")
         .and_then(|v| v.as_array())
         .filter(|q| !q.is_empty())
+        .map(|v| &**v)
 }
 
 /// Label of a question's first option, when it has one.
@@ -215,6 +221,65 @@ mod tests {
             PermissionResponse::Allow { updated_input, .. } => assert!(updated_input.is_none()),
             other => panic!("expected bare Allow, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn questions_present_but_not_an_array_yields_bare_allow() {
+        // If a malformed input has a "questions" field that is not an array,
+        // questions_of returns None and we allow without updatedInput.
+        // Matters: catches schema violations early rather than crashing.
+        let input = json!({"questions": "oops"});
+        let resp = default_response(&input, &HashMap::new());
+        match resp {
+            PermissionResponse::Allow { updated_input, .. } => assert!(updated_input.is_none()),
+            other => panic!("expected bare Allow, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn question_with_empty_options_array_is_skipped() {
+        // A question with an "options" array that exists but is empty (no first option)
+        // is skipped and has no entry in the answers map.
+        // Matters: empty options is degenerate; we should not force an answer.
+        let input = json!({
+            "questions": [{
+                "question": "Q1?",
+                "options": [{"label": "A"}]
+            }, {
+                "question": "Q2?",
+                "options": []
+            }]
+        });
+        let resp = default_response(&input, &HashMap::new());
+        assert_eq!(answers_of(&resp), json!({"Q1?": "A"}));
+    }
+
+    #[test]
+    fn question_with_option_missing_label_field_is_skipped() {
+        // A question whose first option object exists but lacks a "label" field
+        // is skipped and has no entry in answers.
+        // Matters: malformed options should not crash; we skip them gracefully.
+        let input = json!({
+            "questions": [{
+                "question": "Q1?",
+                "options": [{"value": "v1"}]
+            }]
+        });
+        let resp = default_response(&input, &HashMap::new());
+        assert_eq!(answers_of(&resp), json!({}));
+    }
+
+    #[test]
+    fn pending_answer_key_matching_no_question_is_silently_ignored() {
+        // A pending_answers entry keyed by question text that does not match any
+        // question in the prompt is silently dropped.
+        // Matters: stale answers from a previous prompt don't leak into new prompts.
+        let mut pending = HashMap::new();
+        pending.insert("orphan?".to_string(), "answer_value".to_string());
+
+        let resp = default_response(&two_questions(), &pending);
+        // Only the real questions' defaults are in the map; "orphan?" does not appear.
+        assert_eq!(answers_of(&resp), json!({"Q1?": "A1", "Q2?": "B1"}));
     }
 
     #[test]
