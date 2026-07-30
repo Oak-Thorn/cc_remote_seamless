@@ -373,8 +373,15 @@ pub fn run() {
                             tool, clarify_timeout::secs(), summary,
                         );
                         let eng = engine_for_hooks.lock().await;
+                        // 先落库再发送：IM 侧发送失败只会记日志，落库是这条通知
+                        // 唯一不依赖 sidecar 的留痕。
+                        let now = chrono::Utc::now().timestamp();
+                        eng.messages.insert(session_id, "agent", &notice, now).ok();
                         eng.notify_platforms_unconditionally(agent_id, session_id, &notice).await;
                         drop(eng);
+                        let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
+                            "session_id": session_id,
+                        }));
                     }
                     let pi_event = matches!(&event,
                         HookEvent::PiSessionStart { .. } | HookEvent::PiSessionEnd { .. }
