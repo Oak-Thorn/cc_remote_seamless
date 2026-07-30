@@ -99,7 +99,7 @@ impl Engine {
         for agent in self.agents.values() {
             for s in agent.discover_sessions().await {
                 if s.id == session_id {
-                    return label::window_label(session_id, s.working_dir.as_deref());
+                    return label::indexed_label(s.index, session_id, s.working_dir.as_deref());
                 }
             }
         }
