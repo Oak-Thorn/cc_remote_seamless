@@ -395,74 +395,43 @@ mod tests {
             let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
                 .expect("Engine::new failed");
 
-            // Register both connectors
             let claude_code = Arc::new(ClaudeCodeConnector::new("/tmp"));
             let pi = Arc::new(PiConnector::new());
             engine.register_agent(claude_code.clone());
             engine.register_agent(pi.clone());
 
-            // Create sessions in both connectors with interleaved index allocation
-            // ClaudeCode: cc-1, cc-2, cc-3
-            claude_code.handle_hook_event(HookEvent::PromptSubmit {
-                session_id: "cc-1".into(),
-                prompt: None,
-                cwd: None,
-            });
-            claude_code.handle_hook_event(HookEvent::PromptSubmit {
-                session_id: "cc-2".into(),
-                prompt: None,
-                cwd: None,
-            });
-            claude_code.handle_hook_event(HookEvent::PromptSubmit {
-                session_id: "cc-3".into(),
-                prompt: None,
-                cwd: None,
-            });
+            // Allocate the numbers alternating between agents, so index order
+            // interleaves the two agents. No concatenation of per-agent lists can
+            // reproduce that order — which is what makes this test fail if the
+            // cross-agent sort is dropped.
+            let expected = ["mix-pi-1", "mix-cc-1", "mix-pi-2", "mix-cc-2", "mix-pi-3", "mix-cc-3"];
+            for id in expected {
+                crate::agent::index::index_for(id);
+            }
 
-            // Pi: pi-1, pi-2, pi-3
-            pi.handle_hook_event(HookEvent::PiSessionStart {
-                session_id: "pi-1".into(),
-                cwd: None,
-                pid: None,
-                inject_port: None,
-            });
-            pi.handle_hook_event(HookEvent::PiSessionStart {
-                session_id: "pi-2".into(),
-                cwd: None,
-                pid: None,
-                inject_port: None,
-            });
-            pi.handle_hook_event(HookEvent::PiSessionStart {
-                session_id: "pi-3".into(),
-                cwd: None,
-                pid: None,
-                inject_port: None,
-            });
+            for id in ["mix-cc-1", "mix-cc-2", "mix-cc-3"] {
+                claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                    session_id: id.into(),
+                    prompt: None,
+                    cwd: None,
+                });
+            }
+            for id in ["mix-pi-1", "mix-pi-2", "mix-pi-3"] {
+                pi.handle_hook_event(HookEvent::PiSessionStart {
+                    session_id: id.into(),
+                    cwd: None,
+                    pid: None,
+                    inject_port: None,
+                });
+            }
 
-            // Get all sessions from engine (which combines both connectors)
             let sessions = engine.get_sessions().await;
 
-            // Assert that we have sessions from both connectors
-            assert!(sessions.len() >= 6, "expected at least 6 sessions, got {}", sessions.len());
-
-            // Assert that indices are ascending across the entire list (per-agent lists are
-            // sorted but concatenation of multiple agents is not, hence we need to verify
-            // the final result is sorted)
-            let indices: Vec<u32> = sessions.iter().map(|s| s.index).collect();
-            let mut sorted_indices = indices.clone();
-            sorted_indices.sort_unstable();
+            let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
             assert_eq!(
-                indices, sorted_indices,
-                "get_sessions() must return sessions sorted by index ascending; got {:?}",
-                indices
-            );
-
-            // Additionally verify we have sessions from both agents
-            let agents: std::collections::HashSet<_> = sessions.iter().map(|s| s.agent.as_str()).collect();
-            assert!(
-                agents.contains("claude-code") && agents.contains("pi"),
-                "expected sessions from both agents, got {:?}",
-                agents
+                got, expected,
+                "get_sessions() must return sessions sorted by index ascending; indices were {:?}",
+                sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
             );
         });
     }

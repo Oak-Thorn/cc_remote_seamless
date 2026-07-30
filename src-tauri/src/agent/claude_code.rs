@@ -656,9 +656,16 @@ mod tests {
 
     #[test]
     fn discovered_sessions_are_sorted_by_index() {
-        // HashMap 遍历顺序每次都可能不同；用户手上的 /list 必须稳定
+        // HashMap 遍历顺序每次都可能不同；用户手上的 /list 必须稳定。
+        // 序号必须先分配好：留给 discover_sessions 在遍历中现场分配的话，序号天然
+        // 跟遍历顺序一致，删掉排序也照样升序，等于测不到排序。
+        let ids = ["sort-f", "sort-c", "sort-a", "sort-e", "sort-b", "sort-d"];
+        for id in ids {
+            crate::agent::index::index_for(id);
+        }
+
         let connector = ClaudeCodeConnector::new("/tmp");
-        for id in ["sort-a", "sort-b", "sort-c", "sort-d"] {
+        for id in ids {
             connector.handle_hook_event(HookEvent::PromptSubmit {
                 session_id: id.into(),
                 prompt: None,
@@ -669,9 +676,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let sessions = rt.block_on(connector.discover_sessions());
 
-        let indices: Vec<u32> = sessions.iter().map(|s| s.index).collect();
-        let mut expected = indices.clone();
-        expected.sort_unstable();
-        assert_eq!(indices, expected, "discover_sessions must return index-ascending");
+        // index_for 按调用顺序递增，所以 ids 本身就是期望的序号升序。
+        let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            got, ids,
+            "discover_sessions must return index-ascending; indices were {:?}",
+            sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
+        );
     }
 }

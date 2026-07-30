@@ -365,6 +365,34 @@ mod tests {
             _ => panic!("expected StateChange, got {:?}", event),
         }
     }
+
+    #[test]
+    fn discovered_sessions_are_sorted_by_index() {
+        // 序号先分配好，且与 HashMap 无关：交给 discover_sessions 现场分配的话序号
+        // 天然跟遍历顺序一致，删掉排序也照样升序。
+        let ids = ["pi-sort-d", "pi-sort-a", "pi-sort-c", "pi-sort-e", "pi-sort-b"];
+        for id in ids {
+            crate::agent::index::index_for(id);
+        }
+
+        let connector = PiConnector::new();
+        for id in ids {
+            connector.handle_hook_event(HookEvent::PiSessionStart {
+                session_id: id.into(), cwd: None, pid: None, inject_port: None,
+            });
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        // index_for 按调用顺序递增，所以 ids 本身就是期望的序号升序。
+        let got: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            got, ids,
+            "discover_sessions must return index-ascending; indices were {:?}",
+            sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
+        );
+    }
 }
 
 async fn detect_terminal_app(pid: i32) -> String {
