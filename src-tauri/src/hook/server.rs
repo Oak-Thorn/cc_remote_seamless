@@ -424,7 +424,14 @@ async fn handle_elicitation(
             cleanup.disarm();
             response
         }
-        _ => {
+        // Sender dropped: the request was abandoned (e.g. the popup coordinator
+        // dropped a stale waiter), not waited out. Answering by default would
+        // let a Bash/Write through that nobody ever saw.
+        Ok(Err(_)) => {
+            cleanup.disarm();
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
             let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
             cleanup.disarm();
             response
@@ -502,7 +509,12 @@ async fn handle_permission(
             cleanup.disarm();
             response
         }
-        _ => {
+        // Sender dropped: abandoned, not waited out. See handle_elicitation.
+        Ok(Err(_)) => {
+            cleanup.disarm();
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
             let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
             cleanup.disarm();
             response
@@ -607,7 +619,12 @@ async fn handle_pi_permission(
             cleanup.disarm();
             response
         }
-        _ => {
+        // Sender dropped: abandoned, not waited out. See handle_elicitation.
+        Ok(Err(_)) => {
+            cleanup.disarm();
+            PermissionResponse::deny("Request cancelled")
+        }
+        Err(_) => {
             let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "pi").await;
             cleanup.disarm();
             response
@@ -952,6 +969,116 @@ mod tests {
                 assert_eq!(summary, "已按默认放行");
             }
             _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    /// Drop the handler's waiter the way the popup coordinator does when it
+    /// judges an on-screen request stale: remove the entry, which drops its
+    /// `oneshot::Sender` and wakes the handler with `Ok(Err(_))`.
+    async fn drop_pending_waiter(waiters: &PermissionWaiters) {
+        let request_id = loop {
+            if let Some(id) = waiters.lock().await.keys().next().cloned() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        waiters.lock().await.remove(&request_id);
+    }
+
+    #[tokio::test]
+    async fn permission_with_dropped_waiter_denies_without_a_timeout_notice() {
+        // Abandoned is not the same as waited out: answering by default here
+        // would ALLOW a Bash nobody ever saw, and announce a wait that never
+        // happened.
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_permission(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned request must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionRequest { .. } => {}
+            other => panic!("expected PermissionRequest first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned request must not emit a timeout notice",
+        );
+    }
+
+    #[tokio::test]
+    async fn pi_permission_with_dropped_waiter_denies_without_a_timeout_notice() {
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_pi_permission(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0 {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned request must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PiPermissionRequest { .. } => {}
+            other => panic!("expected PiPermissionRequest first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned request must not emit a timeout notice",
+        );
+    }
+
+    /// `start_paused` makes the configured 30–590s wait elapse instantly: the
+    /// runtime advances its clock once nothing else can make progress, so the
+    /// real elapsed-timeout branch is testable without sleeping.
+    #[tokio::test(start_paused = true)]
+    async fn permission_that_really_times_out_allows_and_notifies() {
+        let (state, mut rx) = make_state();
+
+        let out = handle_permission(State(state.clone()), Json(serde_json::json!({
+            "session_id": "sess",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" }
+        }))).await;
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Allow { .. } => {}
+            other => panic!("a real timeout answers with the request's default, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionRequest { .. } => {}
+            other => panic!("expected PermissionRequest first, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionTimedOut { session_id, tool, .. } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(tool, "Bash");
+            }
+            other => panic!("expected PermissionTimedOut, got {:?}", other),
         }
     }
 }
