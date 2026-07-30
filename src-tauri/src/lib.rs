@@ -9,7 +9,7 @@ pub mod logging;
 pub mod auto_approve;
 pub mod clarify_timeout;
 pub mod power;
-mod commands;
+pub mod commands;
 
 use agent::claude_code::ClaudeCodeConnector;
 use agent::pi::PiConnector;
@@ -365,6 +365,17 @@ pub fn run() {
                             "session_id": session_id,
                         }));
                     }
+                    if let HookEvent::PermissionTimedOut { ref session_id, agent_id, ref tool, ref summary } = event {
+                        // 静默自动放行是 2026-07-28 那类"消息消失"问题的同型：
+                        // 用户必须能在 IM 历史里看到超时后发生了什么。
+                        let notice = format!(
+                            "⚠️ {} 请求等待 {}s 无人处理，{}",
+                            tool, clarify_timeout::secs(), summary,
+                        );
+                        let eng = engine_for_hooks.lock().await;
+                        eng.forward_to_platforms(agent_id, session_id, &notice).await;
+                        drop(eng);
+                    }
                     let pi_event = matches!(&event,
                         HookEvent::PiSessionStart { .. } | HookEvent::PiSessionEnd { .. }
                         | HookEvent::PiInput { .. } | HookEvent::PiPreToolUse { .. }
@@ -477,6 +488,8 @@ pub fn run() {
             commands::set_auto_approve,
             commands::get_prevent_sleep,
             commands::set_prevent_sleep,
+            commands::get_clarify_timeout,
+            commands::set_clarify_timeout,
             commands::get_home_dir,
             commands::open_config_dir,
             commands::read_config_file,
