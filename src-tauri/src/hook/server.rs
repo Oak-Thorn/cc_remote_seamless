@@ -42,7 +42,10 @@ pub enum HookEvent {
     /// its default. Emitted so the decision can be announced over IM instead of
     /// silently letting a Bash or Write through. `agent_id` is stamped by the
     /// handler that timed out, since the payload itself carries no agent field.
-    PermissionTimedOut { session_id: String, agent_id: &'static str, tool: String, summary: String },
+    /// `waited_secs` is the wait the handler actually used: the setting is
+    /// runtime-mutable, so re-reading it when the notice is built would report a
+    /// number this request never waited.
+    PermissionTimedOut { session_id: String, agent_id: &'static str, tool: String, summary: String, waited_secs: u64 },
     PiSessionStart { session_id: String, cwd: Option<String>, pid: Option<i32>, inject_port: Option<u16> },
     PiSessionEnd { session_id: String },
     PiInput { session_id: String, text: String, cwd: Option<String> },
@@ -179,6 +182,7 @@ async fn resolve_by_timeout(
     tool: &str,
     session_id: &str,
     agent_id: &'static str,
+    waited_secs: u64,
 ) -> PermissionResponse {
     let entry = state.permission_waiters.lock().await.remove(request_id);
     let (response, summary) = match entry {
@@ -191,13 +195,14 @@ async fn resolve_by_timeout(
     };
     tracing::warn!(
         "Request timed out after {}s: tool={} id={} — {}",
-        crate::clarify_timeout::secs(), tool, request_id, summary,
+        waited_secs, tool, request_id, summary,
     );
     let _ = state.tx.send(HookEvent::PermissionTimedOut {
         session_id: session_id.to_string(),
         agent_id,
         tool: tool.to_string(),
         summary,
+        waited_secs,
     });
     response
 }
@@ -419,7 +424,10 @@ async fn handle_elicitation(
 
     info!("Elicitation waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
+    // Read the setting once: it is runtime-mutable, so the wait and the notice
+    // must both come from this same snapshot.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
@@ -432,7 +440,7 @@ async fn handle_elicitation(
             PermissionResponse::deny("Request cancelled")
         }
         Err(_) => {
-            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code", waited_secs).await;
             cleanup.disarm();
             response
         }
@@ -503,7 +511,9 @@ async fn handle_permission(
 
     info!("Permission request waiting: tool={} id={}", tool, request_id);
 
-    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
+    // Snapshot the wait; see handle_elicitation.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             // respond_permission already removed the entry.
             cleanup.disarm();
@@ -515,7 +525,7 @@ async fn handle_permission(
             PermissionResponse::deny("Request cancelled")
         }
         Err(_) => {
-            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code").await;
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "claude-code", waited_secs).await;
             cleanup.disarm();
             response
         }
@@ -614,7 +624,9 @@ async fn handle_pi_permission(
         request_id: request_id.clone(),
     });
 
-    let decision = match tokio::time::timeout(crate::clarify_timeout::duration(), rx).await {
+    // Snapshot the wait; see handle_elicitation.
+    let waited_secs = crate::clarify_timeout::secs();
+    let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
             cleanup.disarm();
             response
@@ -625,7 +637,7 @@ async fn handle_pi_permission(
             PermissionResponse::deny("Request cancelled")
         }
         Err(_) => {
-            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "pi").await;
+            let response = resolve_by_timeout(&state, &request_id, &tool, &session_id, "pi", waited_secs).await;
             cleanup.disarm();
             response
         }
@@ -816,7 +828,7 @@ mod tests {
         };
         state.permission_waiters.lock().await.insert("req1".to_string(), entry);
 
-        let resp = resolve_by_timeout(&state, "req1", "Tool", "sess", "pi").await;
+        let resp = resolve_by_timeout(&state, "req1", "Tool", "sess", "pi", 590).await;
 
         match resp {
             PermissionResponse::Allow { updated_input: Some(ui), .. } => {
@@ -853,7 +865,7 @@ mod tests {
         };
         state.permission_waiters.lock().await.insert("req2".to_string(), entry);
 
-        let resp = resolve_by_timeout(&state, "req2", "Bash", "sess", "claude-code").await;
+        let resp = resolve_by_timeout(&state, "req2", "Bash", "sess", "claude-code", 590).await;
 
         match resp {
             PermissionResponse::Allow { updated_input: None, updated_permissions: None } => {}
@@ -890,7 +902,7 @@ mod tests {
         };
         state.permission_waiters.lock().await.insert("req3".to_string(), entry);
 
-        let resp = resolve_by_timeout(&state, "req3", "Tool", "sess", "claude-code").await;
+        let resp = resolve_by_timeout(&state, "req3", "Tool", "sess", "claude-code", 590).await;
 
         match resp {
             PermissionResponse::Allow { updated_input: Some(ui), .. } => {
@@ -917,7 +929,7 @@ mod tests {
 
         assert!(state.permission_waiters.lock().await.contains_key("req4"));
 
-        resolve_by_timeout(&state, "req4", "Bash", "sess", "claude-code").await;
+        resolve_by_timeout(&state, "req4", "Bash", "sess", "claude-code", 590).await;
 
         assert!(!state.permission_waiters.lock().await.contains_key("req4"));
     }
@@ -935,7 +947,7 @@ mod tests {
         };
         state.permission_waiters.lock().await.insert("req5".to_string(), entry);
 
-        resolve_by_timeout(&state, "req5", "Write", "sess123", "pi").await;
+        resolve_by_timeout(&state, "req5", "Write", "sess123", "pi", 590).await;
 
         let event = rx.recv().await.unwrap();
         match event {
@@ -953,7 +965,7 @@ mod tests {
         let (state, mut rx) = make_state();
 
         // Request id not registered; entry already gone.
-        let resp = resolve_by_timeout(&state, "nonexistent", "Bash", "sess", "claude-code").await;
+        let resp = resolve_by_timeout(&state, "nonexistent", "Bash", "sess", "claude-code", 590).await;
 
         match resp {
             PermissionResponse::Allow { .. } => {}
@@ -962,13 +974,33 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         match event {
-            HookEvent::PermissionTimedOut { session_id, agent_id, tool, summary } => {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, summary, .. } => {
                 assert_eq!(session_id, "sess");
                 assert_eq!(agent_id, "claude-code");
                 assert_eq!(tool, "Bash");
                 assert_eq!(summary, "已按默认放行");
             }
             _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_event_reports_the_wait_that_actually_elapsed() {
+        // 超时时长是运行时可改的 static；请求在飞行中被改设置时，通知必须报
+        // 这次真正等过的秒数，而不是发通知那一刻读到的新值。
+        let (state, mut rx) = make_state();
+
+        resolve_by_timeout(&state, "req-waited", "Bash", "sess", "claude-code", 42).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PermissionTimedOut { waited_secs, .. } => {
+                assert_eq!(waited_secs, 42);
+                assert_ne!(
+                    waited_secs, crate::clarify_timeout::secs(),
+                    "event must carry the captured wait, not the current setting",
+                );
+            }
+            other => panic!("expected PermissionTimedOut, got {:?}", other),
         }
     }
 

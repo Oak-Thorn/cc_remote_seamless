@@ -365,12 +365,12 @@ pub fn run() {
                             "session_id": session_id,
                         }));
                     }
-                    if let HookEvent::PermissionTimedOut { ref session_id, agent_id, ref tool, ref summary } = event {
+                    if let HookEvent::PermissionTimedOut { ref session_id, agent_id, ref tool, ref summary, waited_secs } = event {
                         // 静默自动放行是 2026-07-28 那类"消息消失"问题的同型：
                         // 用户必须能在 IM 历史里看到超时后发生了什么。
                         let notice = format!(
                             "⚠️ {} 请求等待 {}s 无人处理，{}",
-                            tool, clarify_timeout::secs(), summary,
+                            tool, waited_secs, summary,
                         );
                         let eng = engine_for_hooks.lock().await;
                         // 先落库再发送：IM 侧发送失败只会记日志，落库是这条通知

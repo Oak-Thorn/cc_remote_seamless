@@ -36,11 +36,6 @@ pub fn secs() -> u64 {
     SECS.load(Ordering::Relaxed)
 }
 
-/// The current wait as a `Duration`, for `tokio::time::timeout`.
-pub fn duration() -> std::time::Duration {
-    std::time::Duration::from_secs(secs())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,7 +74,6 @@ mod tests {
         // 并行测试互相覆盖这个 static。
         set_secs(120);
         assert_eq!(secs(), 120);
-        assert_eq!(duration(), std::time::Duration::from_secs(120));
         set_secs(DEFAULT_SECS);
     }
 }
