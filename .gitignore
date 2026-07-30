@@ -31,6 +31,7 @@ tmp.txt
 PLAN.md
 PLAN-*.md
 tmp/
+.loop/
 
 # External services (not part of core)
 third_service/
