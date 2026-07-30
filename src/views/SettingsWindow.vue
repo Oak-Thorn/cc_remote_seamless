@@ -39,10 +39,14 @@ function close() {
   getCurrentWindow().close();
 }
 
-function onClarifyTimeoutChange(event: Event) {
-  const raw = Number((event.target as HTMLInputElement).value);
+async function onClarifyTimeoutChange(event: Event) {
+  const el = event.target as HTMLInputElement;
+  const raw = Number(el.value);
   if (!Number.isFinite(raw)) return;
-  settings.setClarifyTimeout(Math.round(raw));
+  await settings.setClarifyTimeout(Math.round(raw));
+  // 钳制结果与 store 原值相同时 Vue 没有变化可 patch，输入框会留着用户输入的
+  // 越界数字，用户读到的等待时间与实际生效的不一致。
+  el.value = String(settings.clarifyTimeout);
 }
 
 onMounted(async () => {

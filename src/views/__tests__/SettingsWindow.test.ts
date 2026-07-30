@@ -21,7 +21,11 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "get_config_path") return Promise.resolve("/fake/config.toml");
     if (cmd === "read_config_file") return Promise.resolve("");
     if (cmd === "get_clarify_timeout") return Promise.resolve(590);
-    if (cmd === "set_clarify_timeout") return Promise.resolve(args?.secs ?? 590);
+    // 后端会把越界值钳进 30–590 再回传，mock 必须照做，否则测不出"显示值与
+    // 实际生效值不一致"这类问题。
+    if (cmd === "set_clarify_timeout") {
+      return Promise.resolve(Math.min(590, Math.max(30, args?.secs ?? 590)));
+    }
     return Promise.resolve("");
   }),
 }));
@@ -198,6 +202,24 @@ describe("SettingsWindow — Function Tab", () => {
     await input.setValue("120");
     await input.trigger("change");
     expect(invoke).toHaveBeenCalledWith("set_clarify_timeout", { secs: 120 });
+  });
+
+  it("shows the clamped value even when it equals what the store already held", async () => {
+    // 后端把 9999 钳到 590，而 store 本来就是 590 —— Vue 没有变化可 patch，
+    // 输入框会一直显示 9999，用户读到的等待时间比实际生效的更长。
+    const wrapper = await openFunctionTab();
+    // 先让 onMounted 的异步加载全部落定，避免它带来的重渲染顺手把输入框刷回去，
+    // 掩盖这里要验证的问题。
+    await new Promise((r) => setTimeout(r, 20));
+    await wrapper.vm.$nextTick();
+
+    const input = wrapper.find('input[data-test="clarify-timeout"]');
+    await input.setValue("9999");
+    await input.trigger("change");
+    await new Promise((r) => setTimeout(r, 20));
+    await wrapper.vm.$nextTick();
+
+    expect((input.element as HTMLInputElement).value).toBe("590");
   });
 
   it("warns that a timeout auto-approves the request", async () => {
