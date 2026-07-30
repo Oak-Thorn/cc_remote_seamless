@@ -1,0 +1,23 @@
+{
+  "entries": {
+    "rule:demo": {
+      "fingerprint": "rule:demo",
+      "kind": "demo",
+      "title": "t",
+      "severity": "Warn",
+      "first_seen": "t",
+      "last_seen": "t",
+      "count": 1,
+      "status": "pr_open",
+      "pr_url": "http://pr/1",
+      "commit_target": null,
+      "notes": null,
+      "thrash_count": 0,
+      "confidence": 1.0,
+      "evidence": [
+        "a:1"
+      ]
+    }
+  },
+  "cursors": {}
+}

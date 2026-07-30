@@ -146,6 +146,12 @@ impl Engine {
         for agent in self.agents.values() {
             all.extend(agent.discover_sessions().await);
         }
+        // Each agent's discover_sessions() returns results sorted by index ascending,
+        // but concatenating multiple agents' sorted lists does not maintain global order.
+        // The user-visible session number (index) must be consistent across all platforms
+        // (desktop widget, IM /list command, /switch command), so we sort the combined
+        // list by index ascending before returning.
+        all.sort_unstable_by_key(|s| s.index);
         all
     }
 
@@ -323,3 +329,92 @@ fn resolve_engine_sound_path(name: &str, resource_dir: Option<&str>) -> String {
     // Fallback: macOS system sounds (only .aiff)
     format!("/System/Library/Sounds/{}.aiff", name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClaudeCodeConnector;
+    use crate::PiConnector;
+    use crate::hook::server::HookEvent;
+
+    #[test]
+    fn get_sessions_returns_all_sessions_sorted_by_index() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+
+            // Register both connectors
+            let claude_code = Arc::new(ClaudeCodeConnector::new("/tmp"));
+            let pi = Arc::new(PiConnector::new());
+            engine.register_agent(claude_code.clone());
+            engine.register_agent(pi.clone());
+
+            // Create sessions in both connectors with interleaved index allocation
+            // ClaudeCode: cc-1, cc-2, cc-3
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "cc-1".into(),
+                prompt: None,
+                cwd: None,
+            });
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "cc-2".into(),
+                prompt: None,
+                cwd: None,
+            });
+            claude_code.handle_hook_event(HookEvent::PromptSubmit {
+                session_id: "cc-3".into(),
+                prompt: None,
+                cwd: None,
+            });
+
+            // Pi: pi-1, pi-2, pi-3
+            pi.handle_hook_event(HookEvent::PiSessionStart {
+                session_id: "pi-1".into(),
+                cwd: None,
+                pid: None,
+                inject_port: None,
+            });
+            pi.handle_hook_event(HookEvent::PiSessionStart {
+                session_id: "pi-2".into(),
+                cwd: None,
+                pid: None,
+                inject_port: None,
+            });
+            pi.handle_hook_event(HookEvent::PiSessionStart {
+                session_id: "pi-3".into(),
+                cwd: None,
+                pid: None,
+                inject_port: None,
+            });
+
+            // Get all sessions from engine (which combines both connectors)
+            let sessions = engine.get_sessions().await;
+
+            // Assert that we have sessions from both connectors
+            assert!(sessions.len() >= 6, "expected at least 6 sessions, got {}", sessions.len());
+
+            // Assert that indices are ascending across the entire list (per-agent lists are
+            // sorted but concatenation of multiple agents is not, hence we need to verify
+            // the final result is sorted)
+            let indices: Vec<u32> = sessions.iter().map(|s| s.index).collect();
+            let mut sorted_indices = indices.clone();
+            sorted_indices.sort_unstable();
+            assert_eq!(
+                indices, sorted_indices,
+                "get_sessions() must return sessions sorted by index ascending; got {:?}",
+                indices
+            );
+
+            // Additionally verify we have sessions from both agents
+            let agents: std::collections::HashSet<_> = sessions.iter().map(|s| s.agent.as_str()).collect();
+            assert!(
+                agents.contains("claude-code") && agents.contains("pi"),
+                "expected sessions from both agents, got {:?}",
+                agents
+            );
+        });
+    }
+}
+
