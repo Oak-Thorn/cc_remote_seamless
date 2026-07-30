@@ -60,25 +60,35 @@ mod tests {
 
     #[test]
     fn concurrent_access_preserves_invariants() {
-        // Regression test: multiple threads racing on the SAME session id must all
-        // receive one identical number. A narrowed lock scope (e.g., lock-free read
-        // before insert) would allow two threads to assign different numbers to one
-        // session — this test catches that breakage by racing all threads on shared ids.
+        // Regression test catching two distinct breakages:
+        // (a) A narrowed lock scope that hands one session multiple numbers: caught by racing
+        //     all threads on the same shared session ids and verifying each gets one identical
+        //     number regardless of thread count.
+        // (b) Two concurrently-first-seen distinct sessions colliding on the same number: caught
+        //     by having each thread also call index_for on its own unique id and verifying all
+        //     those unique ids receive distinct numbers from each other.
         const NUM_THREADS: usize = 4;
         const NUM_SHARED_SESSIONS: usize = 3;
+        const NUM_UNIQUE_SESSIONS: usize = NUM_THREADS; // one per thread
 
         std::thread::scope(|s| {
             let mut handles = vec![];
 
-            // All threads race on the same shared session ids
-            for _t in 0..NUM_THREADS {
+            // All threads race on the same shared session ids, and each thread also
+            // exercises a unique session id to catch cross-id collisions.
+            for t in 0..NUM_THREADS {
                 let handle = s.spawn(move || {
                     let mut results = vec![];
-                    for s in 0..NUM_SHARED_SESSIONS {
-                        let sid = format!("concurrent-shared-s{}", s);
+                    // Shared ids: all threads call index_for on each of these
+                    for session_idx in 0..NUM_SHARED_SESSIONS {
+                        let sid = format!("concurrent-shared-s{}", session_idx);
                         let idx = index_for(&sid);
                         results.push((sid, idx));
                     }
+                    // Unique id: each thread also exercises its own id
+                    let unique_sid = format!("concurrent-unique-t{}", t);
+                    let idx = index_for(&unique_sid);
+                    results.push((unique_sid, idx));
                     results
                 });
                 handles.push(handle);
@@ -86,9 +96,10 @@ mod tests {
 
             let all_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-            // All threads calling index_for on same session id must get same number
-            for s in 0..NUM_SHARED_SESSIONS {
-                let sid = format!("concurrent-shared-s{}", s);
+            // Assertion 1: Shared-id invariant.
+            // All threads calling index_for on the same session id must get the same number.
+            for session_idx in 0..NUM_SHARED_SESSIONS {
+                let sid = format!("concurrent-shared-s{}", session_idx);
                 let mut indices = vec![];
                 for thread_results in &all_results {
                     for (sess_id, idx) in thread_results {
@@ -114,18 +125,28 @@ mod tests {
                 }
             }
 
-            // Distinct sessions never get the same number: collect one index per session
-            let mut session_indices = std::collections::HashMap::new();
-            for thread_results in all_results {
-                for (sid, idx) in thread_results {
-                    session_indices.insert(sid, idx);
+            // Assertion 2: Cross-id collision invariant.
+            // Distinct sessions concurrently first-seen must never collide on the same number.
+            // Collect indices for all unique-id sessions and assert they are all distinct.
+            let mut unique_indices = vec![];
+            for thread_results in &all_results {
+                for (sess_id, idx) in thread_results {
+                    if sess_id.starts_with("concurrent-unique-") {
+                        unique_indices.push(*idx);
+                    }
                 }
             }
-            let mut seen_indices = std::collections::HashSet::new();
-            for (_sid, idx) in session_indices {
+            assert_eq!(
+                unique_indices.len(),
+                NUM_UNIQUE_SESSIONS,
+                "should have collected {} unique-session indices",
+                NUM_UNIQUE_SESSIONS
+            );
+            let mut seen_unique_indices = std::collections::HashSet::new();
+            for idx in unique_indices {
                 assert!(
-                    seen_indices.insert(idx),
-                    "index {} assigned to multiple distinct sessions, collision detected",
+                    seen_unique_indices.insert(idx),
+                    "index {} assigned to multiple distinct concurrent sessions, collision detected",
                     idx
                 );
             }
