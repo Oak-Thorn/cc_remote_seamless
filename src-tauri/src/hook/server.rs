@@ -1084,6 +1084,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn elicitation_with_dropped_waiter_denies_without_a_timeout_notice() {
+        // Elicitation shares the same popup coordinator that drops stale waiters
+        // via Ok(Err(_)); merging that arm into `_ =>` would auto-allow a Bash
+        // nobody ever saw and emit a spurious PermissionTimedOut.
+        let (state, mut rx) = make_state();
+        let waiters = state.permission_waiters.clone();
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                handle_elicitation(State(state), Json(serde_json::json!({
+                    "session_id": "sess",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf /tmp/x" }
+                }))).await
+            }
+        });
+
+        drop_pending_waiter(&waiters).await;
+        let out = handler.await.unwrap();
+
+        match out.0.hook_specific_output.decision {
+            PermissionResponse::Deny { .. } => {}
+            other => panic!("abandoned elicitation must not be allowed, got {:?}", other),
+        }
+        match rx.recv().await.unwrap() {
+            HookEvent::Elicitation { .. } => {}
+            other => panic!("expected Elicitation first, got {:?}", other),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an abandoned elicitation must not emit a timeout notice",
+        );
+    }
+
     /// `start_paused` makes the configured 30–590s wait elapse instantly: the
     /// runtime advances its clock once nothing else can make progress, so the
     /// real elapsed-timeout branch is testable without sleeping.
