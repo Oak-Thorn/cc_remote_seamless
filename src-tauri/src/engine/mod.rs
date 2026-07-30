@@ -1,3 +1,4 @@
+pub mod ideas;
 pub mod label;
 pub mod router;
 pub mod slash;
