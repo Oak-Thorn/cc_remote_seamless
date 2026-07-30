@@ -775,4 +775,183 @@ mod tests {
             }
         }));
     }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_ask_user_question_returns_first_option() {
+        let (state, mut rx) = make_state();
+        let question_input = serde_json::json!({
+            "questions": [{
+                "question": "Choose?",
+                "options": [
+                    {"label": "First"},
+                    {"label": "Second"}
+                ]
+            }]
+        });
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: question_input.clone(),
+            tool: "Tool".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req1".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req1", "Tool", "sess", "pi").await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: Some(ui), .. } => {
+                assert_eq!(ui.get("answers").unwrap(), &serde_json::json!({"Choose?": "First"}));
+                assert_eq!(ui.get("questions").unwrap(), question_input.get("questions").unwrap());
+            }
+            _ => panic!("expected Allow with updatedInput"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, .. } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(agent_id, "pi");
+                assert_eq!(tool, "Tool");
+            }
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_plain_tool_returns_bare_allow() {
+        // Delayed auto-approve: Bash/Write with no questions times out and is allowed.
+        let (state, mut rx) = make_state();
+        let plain_input = serde_json::json!({ "command": "ls -la" });
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: plain_input,
+            tool: "Bash".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req2".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req2", "Bash", "sess", "claude-code").await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: None, updated_permissions: None } => {}
+            _ => panic!("expected bare Allow"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { .. } => {}
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_preserves_pending_answers() {
+        let (state, _rx) = make_state();
+        let question_input = serde_json::json!({
+            "questions": [
+                {"question": "Q1?", "options": [{"label": "A1"}, {"label": "A2"}]},
+                {"question": "Q2?", "options": [{"label": "B1"}]}
+            ]
+        });
+
+        let mut pending = HashMap::new();
+        pending.insert("Q1?".to_string(), "A2".to_string());
+
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: question_input.clone(),
+            tool: "Tool".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: pending,
+        };
+        state.permission_waiters.lock().await.insert("req3".to_string(), entry);
+
+        let resp = resolve_by_timeout(&state, "req3", "Tool", "sess", "claude-code").await;
+
+        match resp {
+            PermissionResponse::Allow { updated_input: Some(ui), .. } => {
+                let answers = ui.get("answers").unwrap();
+                assert_eq!(answers.get("Q1?").unwrap(), &serde_json::json!("A2"));
+                assert_eq!(answers.get("Q2?").unwrap(), &serde_json::json!("B1"));
+            }
+            _ => panic!("expected Allow with answers"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_removes_waiter_entry() {
+        let (state, _rx) = make_state();
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: serde_json::json!({"command": "test"}),
+            tool: "Bash".to_string(),
+            session_id: "sess".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req4".to_string(), entry);
+
+        assert!(state.permission_waiters.lock().await.contains_key("req4"));
+
+        resolve_by_timeout(&state, "req4", "Bash", "sess", "claude-code").await;
+
+        assert!(!state.permission_waiters.lock().await.contains_key("req4"));
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_emits_event_with_correct_agent_id() {
+        let (state, mut rx) = make_state();
+        let entry = PermissionWaiterEntry {
+            sender: oneshot::channel().0,
+            suggestions: vec![],
+            input: serde_json::json!({"command": "test"}),
+            tool: "Write".to_string(),
+            session_id: "sess123".to_string(),
+            pending_answers: HashMap::new(),
+        };
+        state.permission_waiters.lock().await.insert("req5".to_string(), entry);
+
+        resolve_by_timeout(&state, "req5", "Write", "sess123", "pi").await;
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, .. } => {
+                assert_eq!(session_id, "sess123");
+                assert_eq!(tool, "Write");
+                assert_eq!(agent_id, "pi");
+            }
+            _ => panic!("expected PermissionTimedOut with agent_id=pi"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_by_timeout_missing_entry_still_returns_allow_and_emits_event() {
+        let (state, mut rx) = make_state();
+
+        // Request id not registered; entry already gone.
+        let resp = resolve_by_timeout(&state, "nonexistent", "Bash", "sess", "claude-code").await;
+
+        match resp {
+            PermissionResponse::Allow { .. } => {}
+            _ => panic!("expected Allow response"),
+        }
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::PermissionTimedOut { session_id, agent_id, tool, summary } => {
+                assert_eq!(session_id, "sess");
+                assert_eq!(agent_id, "claude-code");
+                assert_eq!(tool, "Bash");
+                assert_eq!(summary, "已按默认放行");
+            }
+            _ => panic!("expected PermissionTimedOut event"),
+        }
+    }
 }
