@@ -220,14 +220,20 @@ describe("useSettingsStore", () => {
     });
 
     it("reverts when the backend rejects the change", async () => {
-      // 显示 30s 而实际等 590s 会让用户误判 Agent 卡住了
+      // 显示 30s 而实际等 590s 会让用户误判 Agent 卡住了。
+      // 设置到非默认值再拒绝来验证真的恢复了，而非巧合默认值相同。
       const store = useSettingsStore();
       vi.mocked(invoke).mockClear();
+
+      // Set to a non-default value and await the successful update
+      vi.mocked(invoke).mockResolvedValueOnce(120);
+      await store.setClarifyTimeout(120);
+      expect(store.clarifyTimeout).toBe(120);
+
+      // Now reject and verify it reverts to the previous value, not 60 and not the default
       vi.mocked(invoke).mockRejectedValueOnce(new Error("config read-only"));
-
       await store.setClarifyTimeout(60);
-
-      expect(store.clarifyTimeout).toBe(590);
+      expect(store.clarifyTimeout).toBe(120);
     });
 
     it("does not write to localStorage", async () => {
