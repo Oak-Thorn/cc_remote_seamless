@@ -8,6 +8,7 @@ import FloatingIconView, { type FloatingIconColor } from "../components/icons/Fl
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow, currentMonitor, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
+import { sessionName } from "../utils/sessionName";
 
 const store = useSessionStore();
 const msgStore = useMessageStore();
@@ -157,11 +158,6 @@ watch(selected, (id) => {
     });
   }
 });
-
-function sessionName(s: { id: string; agent: string; workingDir: string | null }) {
-  const dir = s.workingDir ? (s.workingDir.split("/").pop() || "~") : "~";
-  return `${dir} [${s.agent}]`;
-}
 
 function shortContent(text: string) {
   const line = text.split("\n")[0];
