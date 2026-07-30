@@ -1122,9 +1122,25 @@ mod tests {
     /// `start_paused` makes the configured 30–590s wait elapse instantly: the
     /// runtime advances its clock once nothing else can make progress, so the
     /// real elapsed-timeout branch is testable without sleeping.
+    ///
+    /// NOTE: `clarify_timeout` is a process-wide static; `cargo test` runs tests
+    /// in parallel. We avoid asserting a literal by snapshotting the value we set
+    /// immediately before spawning the handler — exactly mirroring what the
+    /// handler itself does — then comparing the event's `waited_secs` against
+    /// that snapshot. If another test mutates the static between our set and the
+    /// handler's read, both the snapshot and the event will reflect the same
+    /// clobbered value and the assert still holds. The only scenario that could
+    /// produce a mismatch is if a concurrent test mutates the static *after* the
+    /// handler reads it but *before* the event is emitted — impossible, since
+    /// the handler sets `waited_secs` once before the await and never re-reads.
     #[tokio::test(start_paused = true)]
     async fn permission_that_really_times_out_allows_and_notifies() {
         let (state, mut rx) = make_state();
+
+        // Use a non-default value so the assertion is sensitive: replacing
+        // `waited_secs` with a literal `7` in resolve_by_timeout would fail.
+        crate::clarify_timeout::set_secs(60);
+        let expected_secs = crate::clarify_timeout::secs();
 
         let out = handle_permission(State(state.clone()), Json(serde_json::json!({
             "session_id": "sess",
@@ -1141,11 +1157,16 @@ mod tests {
             other => panic!("expected PermissionRequest first, got {:?}", other),
         }
         match rx.recv().await.unwrap() {
-            HookEvent::PermissionTimedOut { session_id, tool, .. } => {
+            HookEvent::PermissionTimedOut { session_id, tool, waited_secs, .. } => {
                 assert_eq!(session_id, "sess");
                 assert_eq!(tool, "Bash");
+                assert_eq!(waited_secs, expected_secs,
+                    "waited_secs must carry the snapshot from handler entry, not a hardcoded value");
             }
             other => panic!("expected PermissionTimedOut, got {:?}", other),
         }
+
+        // Restore default so we don't bleed into other tests.
+        crate::clarify_timeout::set_secs(crate::clarify_timeout::DEFAULT_SECS);
     }
 }
