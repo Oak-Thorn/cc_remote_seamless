@@ -14,10 +14,16 @@ use chrono::{DateTime, Local};
 /// who would otherwise convert every entry in their head.
 const TIMESTAMP: &str = "%Y-%m-%d %H:%M:%S";
 
-/// Render one entry, ending in a single newline.
+/// Render one entry, ending in exactly one newline.
 ///
-/// A body beginning with `## ` is indented one space: left alone it would be
-/// read back as a new entry heading, splitting one idea into two.
+/// Any line in the body that starts with `## ` is indented one space: `## `
+/// is the entry-heading marker this file uses, so an unescaped interior line
+/// would be parsed as a new heading, splitting one idea into two. Lines that
+/// start with `#` or `###` are left alone — only `## ` triggers the escape,
+/// to avoid mangling ordinary Markdown the user wrote on purpose.
+///
+/// The output always ends in exactly one `\n`. `append` relies on this when
+/// deciding how many newlines to insert between entries.
 pub(crate) fn format_entry(
     now: DateTime<Local>,
     project: Option<&str>,
@@ -29,11 +35,20 @@ pub(crate) fn format_entry(
         None => format!("## {}", stamp),
     };
     let body = text.trim();
-    let body = if body.starts_with("## ") {
-        format!(" {}", body)
-    } else {
-        body.to_string()
-    };
+    // Escape every `## ` line, not just the first: a multi-line idea can have
+    // the marker anywhere, and the corruption (one idea read as two) is the
+    // same regardless of which line triggers it.
+    let body = body
+        .lines()
+        .map(|line| {
+            if line.starts_with("## ") {
+                format!(" {}", line)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     format!("{}\n\n{}\n", heading, body)
 }
 
@@ -170,5 +185,86 @@ mod tests {
         let result = append(&path, "## t\n\n内容\n");
 
         assert!(result.is_err(), "写入失败必须回报");
+    }
+
+    // --- FINDING 1: interior ## lines must also be escaped ---
+
+    #[test]
+    fn interior_heading_marker_is_also_escaped() {
+        // Catches: only the first line was escaped; an interior `## ` would be
+        // parsed as a new entry heading, splitting one idea into two.
+        let entry = format_entry(
+            at(2026, 7, 30, 9, 5, 0),
+            None,
+            "背景\n## 一、现状\n正文",
+        );
+        assert_eq!(
+            entry,
+            "## 2026-07-30 09:05:00\n\n背景\n ## 一、现状\n正文\n"
+        );
+    }
+
+    #[test]
+    fn multiple_interior_heading_markers_are_all_escaped() {
+        // Catches: only one `## ` line was escaped; several would leave later
+        // lines unescaped, still corrupting the file.
+        let entry = format_entry(
+            at(2026, 7, 30, 9, 5, 0),
+            None,
+            "背景\n## 一、现状\n中间\n## 二、问题\n结论",
+        );
+        assert_eq!(
+            entry,
+            "## 2026-07-30 09:05:00\n\n背景\n ## 一、现状\n中间\n ## 二、问题\n结论\n"
+        );
+    }
+
+    #[test]
+    fn single_and_triple_hash_lines_are_left_alone() {
+        // Catches: over-eager escaping of `#` or `###` would mangle ordinary
+        // Markdown the user wrote on purpose; only `## ` is the heading marker.
+        let entry = format_entry(
+            at(2026, 7, 30, 9, 5, 0),
+            None,
+            "# 一级\n### 三级\n## 二级",
+        );
+        assert_eq!(
+            entry,
+            "## 2026-07-30 09:05:00\n\n# 一级\n### 三级\n ## 二级\n"
+        );
+    }
+
+    // --- FINDING 2: blank-line separation must hold even without trailing newline ---
+
+    #[test]
+    fn append_still_separates_with_blank_line_when_file_does_not_end_in_newline() {
+        // Catches: using file length > 0 to infer a trailing newline; a hand-
+        // edited file that drops the final `\n` would produce one newline instead
+        // of a blank line, running two headings together.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        // Write content that does NOT end in a newline, simulating a hand edit.
+        std::fs::write(&path, "## t1\n\n第一条").unwrap();
+
+        append(&path, "## t2\n\n第二条\n").unwrap();
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, "## t1\n\n第一条\n\n## t2\n\n第二条\n");
+    }
+
+    #[test]
+    fn append_to_empty_file_does_not_start_with_stray_blank_line() {
+        // Catches: inserting a leading newline for a 0-byte file, which would
+        // put a blank line before the first heading.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        std::fs::write(&path, "").unwrap(); // exists but empty
+
+        append(&path, "## t\n\n第一条\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "## t\n\n第一条\n"
+        );
     }
 }
