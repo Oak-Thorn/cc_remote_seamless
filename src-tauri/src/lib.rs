@@ -7,6 +7,7 @@ pub mod window;
 pub mod config;
 pub mod logging;
 pub mod auto_approve;
+pub mod clarify_timeout;
 pub mod power;
 mod commands;
 
@@ -49,6 +50,10 @@ pub fn run() {
     // Hold the assertion from startup, before any window exists: a pushed IM
     // event that arrives while the Mac is asleep is dropped, not replayed.
     power::set_enabled(config::prevent_sleep());
+
+    // Read before the hook server exists: a request arriving in the first
+    // seconds must already wait for the configured time, not the default.
+    clarify_timeout::set_secs(config::clarify_timeout_secs());
 
     install_pi_extension();
     install_claude_hooks(hook_port);

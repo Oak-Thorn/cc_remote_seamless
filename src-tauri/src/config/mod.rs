@@ -5,7 +5,7 @@ use tracing::{info, warn};
 
 mod settings;
 
-use settings::{read_flag, write_flag};
+use settings::{read_flag, read_int, write_flag, write_int};
 
 /// Default for `general.prevent_sleep`: on. The app exists to be reachable
 /// remotely, and a sleeping Mac silently drops pushed IM events.
@@ -126,6 +126,27 @@ pub fn log_to_file() -> bool {
 /// Persist the log-to-file preference.
 pub fn set_log_to_file(enabled: bool) -> Result<(), String> {
     write_persisted("log_to_file", enabled)
+}
+
+/// The persisted clarification/permission timeout, clamped to the range the
+/// hook ceiling allows.
+pub fn clarify_timeout_secs() -> u64 {
+    match config_path() {
+        Some(p) => read_int(
+            &p,
+            "clarify_timeout_secs",
+            crate::clarify_timeout::DEFAULT_SECS,
+            crate::clarify_timeout::MIN_SECS,
+            crate::clarify_timeout::MAX_SECS,
+        ),
+        None => crate::clarify_timeout::DEFAULT_SECS,
+    }
+}
+
+/// Persist the clarification/permission timeout.
+pub fn set_clarify_timeout_secs(secs: u64) -> Result<(), String> {
+    let path = config_path().ok_or("cannot determine home directory")?;
+    write_int(&path, "clarify_timeout_secs", secs)
 }
 
 fn read_persisted(key: &str, default: bool) -> bool {
