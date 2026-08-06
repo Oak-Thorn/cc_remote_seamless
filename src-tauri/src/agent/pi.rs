@@ -2,7 +2,6 @@ use crate::agent::{AgentConnector, AgentEvent, EventSender, SessionInfo, Session
 use crate::hook::server::HookEvent;
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
-use std::time::Instant;
 use tracing::info;
 
 struct PiSession {
@@ -11,7 +10,6 @@ struct PiSession {
     working_dir: Option<String>,
     pid: Option<i32>,
     inject_port: Option<u16>,
-    last_event: Instant,
 }
 
 pub struct PiConnector {
@@ -37,6 +35,8 @@ impl PiConnector {
                 self.emit(AgentEvent::StateChange { session_id, state: SessionState::Idle });
             }
             HookEvent::PiInput { session_id, cwd, .. } => {
+                // Mirrors claude_code's PromptSubmit: submitting a prompt only
+                // moves the session to Busy.
                 self.upsert(&session_id, SessionState::Busy, cwd, None, None);
             }
             HookEvent::PiPreToolUse { session_id, cwd, .. } => {
@@ -48,7 +48,8 @@ impl PiConnector {
             HookEvent::PiPermissionRequest { session_id, tool, input, cwd, .. } => {
                 // Mirror the claude_code path: skip WaitingPermission (and its
                 // sound) when the auto-approve toggle will resolve this request
-                // immediately in the lib.rs hook loop.
+                // immediately in the lib.rs hook loop. Tools that require user
+                // input are never auto-approved, so they still wait here.
                 let will_auto_approve = crate::auto_approve::is_enabled()
                     && !crate::auto_approve::requires_user_input(&tool);
                 if !will_auto_approve {
@@ -81,7 +82,6 @@ impl PiConnector {
             working_dir: cwd.clone(),
             pid,
             inject_port,
-            last_event: Instant::now(),
         });
         if cwd.is_some() {
             entry.working_dir = cwd;
@@ -92,7 +92,6 @@ impl PiConnector {
         if inject_port.is_some() {
             entry.inject_port = inject_port;
         }
-        entry.last_event = Instant::now();
         entry.state = state.clone();
         drop(sessions);
 
@@ -139,13 +138,15 @@ impl PiConnector {
     }
 
     pub fn reap_stale(&self) {
+        // Mirror claude_code's reconcile: only reap a session once its process
+        // has actually exited. A quiet-but-alive session is still a live
+        // session — removing it on an idle timeout wrongly dropped the active
+        // session and emitted a spurious Idle, replaying the finish sound long
+        // after the agent was really done.
         let stale: Vec<String> = {
             let sessions = self.sessions.read().unwrap();
             sessions.iter()
-                .filter(|(_, s)| {
-                    s.last_event.elapsed().as_secs() > 300
-                        || s.pid.map(|p| !process_alive(p)).unwrap_or(false)
-                })
+                .filter(|(_, s)| s.pid.map(|p| !process_alive(p)).unwrap_or(false))
                 .map(|(id, _)| id.clone())
                 .collect()
         };

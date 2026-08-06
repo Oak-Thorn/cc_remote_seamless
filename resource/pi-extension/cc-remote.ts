@@ -138,7 +138,12 @@ export default function (pi: ExtensionAPI) {
     post("/pi/agent_start", { session_id: SESSION_ID, cwd });
   });
 
-  pi.on("agent_end", async () => {
+  // Fire the "finished" signal only when Pi will not continue running
+  // automatically. `agent_end` fires per low-level run (auto-retry,
+  // auto-compact + retry, queued follow-ups), so using it made the finish
+  // sound repeat mid-task; `agent_settled` fires once when the main agent is
+  // truly done.
+  pi.on("agent_settled", async () => {
     post("/pi/stop", { session_id: SESSION_ID, cwd });
   });
 
