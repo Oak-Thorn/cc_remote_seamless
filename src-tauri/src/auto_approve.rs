@@ -18,8 +18,16 @@ pub fn is_enabled() -> bool {
 /// side effect). Auto-approving these is meaningless: the permission is
 /// granted but no answer is produced, so the request must always be routed
 /// to the user regardless of the auto-approve toggle.
+///
+/// `ExitPlanMode` belongs here for the same reason as `AskUserQuestion`: the
+/// CLI is asking which way to leave plan mode (approve / approve and
+/// auto-accept edits / keep planning), so an `allow` answers nothing. Claude
+/// Code keeps its own approval prompt open in the terminal and later fires a
+/// `Notification` with `permission_prompt`, which flips the session to
+/// WaitingPermission and plays the sound — leaving the user with an audio cue
+/// and no popup.
 pub fn requires_user_input(tool: &str) -> bool {
-    matches!(tool, "AskUserQuestion")
+    matches!(tool, "AskUserQuestion" | "ExitPlanMode")
 }
 
 #[cfg(test)]
@@ -29,6 +37,11 @@ mod tests {
     #[test]
     fn ask_user_question_requires_user_input() {
         assert!(requires_user_input("AskUserQuestion"));
+    }
+
+    #[test]
+    fn exit_plan_mode_requires_user_input() {
+        assert!(requires_user_input("ExitPlanMode"));
     }
 
     #[test]

@@ -719,6 +719,55 @@ mod tests {
     }
 
     #[test]
+    fn exit_plan_mode_waits_even_when_auto_approve_is_on() {
+        // Auto-approving ExitPlanMode answers nothing: Claude Code keeps its
+        // plan-approval prompt open in the terminal and only signals it via a
+        // later Notification, so the user got the sound with no popup. The
+        // session must enter WaitingPermission so the request is routed.
+        // No other test reads the auto-approve flag; restore it regardless.
+        let previous = crate::auto_approve::is_enabled();
+        crate::auto_approve::set_enabled(true);
+
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        connector.handle_hook_event(HookEvent::SessionStart { session_id: "plan-s1".into(), cwd: None });
+        connector.handle_hook_event(HookEvent::PermissionRequest {
+            session_id: "plan-s1".into(),
+            tool: "ExitPlanMode".into(),
+            input: "{\"plan\":\"# Context\"}".into(),
+            cwd: None,
+            request_id: "plan-s1:req".into(),
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        crate::auto_approve::set_enabled(previous);
+        assert_eq!(sessions[0].state, SessionState::WaitingPermission);
+    }
+
+    #[test]
+    fn side_effect_tool_skips_waiting_when_auto_approve_is_on() {
+        // The flip side: a plain side-effect tool that really will be resolved
+        // by auto-approve must not flicker into WaitingPermission or ring.
+        let previous = crate::auto_approve::is_enabled();
+        crate::auto_approve::set_enabled(true);
+
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        connector.handle_hook_event(HookEvent::SessionStart { session_id: "auto-s1".into(), cwd: None });
+        connector.handle_hook_event(HookEvent::PermissionRequest {
+            session_id: "auto-s1".into(),
+            tool: "Bash".into(),
+            input: "{}".into(),
+            cwd: None,
+            request_id: "auto-s1:req".into(),
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+
+        crate::auto_approve::set_enabled(previous);
+        assert_eq!(sessions[0].state, SessionState::Idle);
+    }
+
+    #[test]
     fn subagent_tool_still_marks_busy_when_not_waiting() {
         let connector = ClaudeCodeConnector::new("/tmp");
         let rt = tokio::runtime::Runtime::new().unwrap();
