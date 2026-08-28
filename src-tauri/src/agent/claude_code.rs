@@ -100,8 +100,12 @@ impl ClaudeCodeConnector {
             HookEvent::PromptSubmit { session_id, cwd, .. } => {
                 self.update_state(&session_id, SessionState::Busy, cwd);
             }
-            HookEvent::PreToolUse { session_id, cwd, .. } => {
-                self.update_state(&session_id, SessionState::Busy, cwd);
+            HookEvent::PreToolUse { session_id, cwd, from_subagent, .. } => {
+                if from_subagent {
+                    self.update_state_busy_unless_waiting(&session_id, cwd);
+                } else {
+                    self.update_state(&session_id, SessionState::Busy, cwd);
+                }
             }
             HookEvent::PermissionRequest { session_id, tool, input, cwd, .. } => {
                 // When the auto-approve toggle will resolve this request
@@ -121,20 +125,30 @@ impl ClaudeCodeConnector {
                 self.sessions.write().unwrap().remove(&session_id);
                 self.emit(AgentEvent::StateChange { session_id, state: SessionState::Idle });
             }
-            HookEvent::PostToolUse { session_id, cwd, .. } => {
-                self.update_state(&session_id, SessionState::Busy, cwd);
+            HookEvent::PostToolUse { session_id, cwd, from_subagent, .. } => {
+                if from_subagent {
+                    self.update_state_busy_unless_waiting(&session_id, cwd);
+                } else {
+                    self.update_state(&session_id, SessionState::Busy, cwd);
+                }
             }
-            HookEvent::PostToolUseFailure { session_id, cwd, .. } => {
-                self.update_state(&session_id, SessionState::Busy, cwd);
+            HookEvent::PostToolUseFailure { session_id, cwd, from_subagent, .. } => {
+                if from_subagent {
+                    self.update_state_busy_unless_waiting(&session_id, cwd);
+                } else {
+                    self.update_state(&session_id, SessionState::Busy, cwd);
+                }
             }
             HookEvent::StopFailure { session_id, cwd } => {
                 self.update_state(&session_id, SessionState::Idle, cwd);
             }
             HookEvent::SubagentStart { session_id, cwd } => {
-                self.update_state(&session_id, SessionState::Busy, cwd);
+                // A sub-agent starting must not cancel a pending interactive
+                // prompt owned by the main agent on the same session.
+                self.update_state_busy_unless_waiting(&session_id, cwd);
             }
             HookEvent::SubagentStop { session_id, cwd } => {
-                self.update_state(&session_id, SessionState::Busy, cwd);
+                self.update_state_busy_unless_waiting(&session_id, cwd);
             }
             HookEvent::Notification { session_id, cwd, notification_type } => {
                 if notification_type.as_deref() == Some("permission_prompt") {
@@ -156,6 +170,28 @@ impl ClaudeCodeConnector {
 
     fn update_state(&self, session_id: &str, state: SessionState, cwd: Option<String>) {
         self.update_state_from(session_id, state, cwd, "hook");
+    }
+
+    /// Mark the session `Busy`, but never override an active `WaitingPermission`.
+    /// Used for sub-agent (async Task) tool churn and sub-agent lifecycle
+    /// events: those share the parent `session_id`, so an unguarded `Busy`
+    /// transition would pull the session out of `WaitingPermission` and make
+    /// the popup coordinator cancel a still-pending interactive prompt.
+    fn update_state_busy_unless_waiting(&self, session_id: &str, cwd: Option<String>) {
+        let is_waiting = self
+            .sessions
+            .read()
+            .unwrap()
+            .get(session_id)
+            .map(|c| c.state == SessionState::WaitingPermission)
+            .unwrap_or(false);
+        if is_waiting {
+            // Keep WaitingPermission; still refresh cwd/last_event indirectly by
+            // skipping the transition. The main agent's own next event (which
+            // carries no agent_id) will move the state when appropriate.
+            return;
+        }
+        self.update_state(session_id, SessionState::Busy, cwd);
     }
 
     fn update_state_from(&self, session_id: &str, state: SessionState, cwd: Option<String>, source: &str) {
@@ -635,6 +671,68 @@ mod tests {
             }
             _ => panic!("wrong event"),
         }
+    }
+
+    #[test]
+    fn subagent_tool_does_not_cancel_pending_permission() {
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Main agent asks a question → session enters WaitingPermission.
+        connector.handle_hook_event(HookEvent::PermissionRequest {
+            session_id: "s1".into(),
+            tool: "AskUserQuestion".into(),
+            input: "{}".into(),
+            cwd: None,
+            request_id: "s1:req".into(),
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+        assert_eq!(sessions[0].state, SessionState::WaitingPermission);
+
+        // A concurrent sub-agent fires a tool call. It must NOT pull the
+        // session out of WaitingPermission (which would cancel the popup).
+        connector.handle_hook_event(HookEvent::PreToolUse {
+            session_id: "s1".into(),
+            tool: "Bash".into(),
+            input: "{}".into(),
+            cwd: None,
+            from_subagent: true,
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+        assert_eq!(sessions[0].state, SessionState::WaitingPermission);
+
+        // SubagentStart is likewise guarded.
+        connector.handle_hook_event(HookEvent::SubagentStart { session_id: "s1".into(), cwd: None });
+        let sessions = rt.block_on(connector.discover_sessions());
+        assert_eq!(sessions[0].state, SessionState::WaitingPermission);
+
+        // The main agent's own tool call (no agent_id) resolves the wait.
+        connector.handle_hook_event(HookEvent::PreToolUse {
+            session_id: "s1".into(),
+            tool: "Bash".into(),
+            input: "{}".into(),
+            cwd: None,
+            from_subagent: false,
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+        assert_eq!(sessions[0].state, SessionState::Busy);
+    }
+
+    #[test]
+    fn subagent_tool_still_marks_busy_when_not_waiting() {
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        connector.handle_hook_event(HookEvent::SessionStart { session_id: "s1".into(), cwd: None });
+        connector.handle_hook_event(HookEvent::PreToolUse {
+            session_id: "s1".into(),
+            tool: "Bash".into(),
+            input: "{}".into(),
+            cwd: None,
+            from_subagent: true,
+        });
+        let sessions = rt.block_on(connector.discover_sessions());
+        assert_eq!(sessions[0].state, SessionState::Busy);
     }
 
     #[test]

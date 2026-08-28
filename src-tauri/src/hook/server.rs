@@ -26,9 +26,13 @@ pub enum HookEvent {
     SessionStart { session_id: String, cwd: Option<String> },
     SessionEnd { session_id: String },
     PromptSubmit { session_id: String, prompt: Option<String>, cwd: Option<String> },
-    PreToolUse { session_id: String, tool: String, input: String, cwd: Option<String> },
-    PostToolUse { session_id: String, tool: String, input: String, cwd: Option<String> },
-    PostToolUseFailure { session_id: String, tool: String, input: String, cwd: Option<String> },
+    /// `from_subagent` is true when the payload carries an `agent_id`, i.e. the
+    /// tool call originates from an async sub-agent (Task) rather than the main
+    /// agent. Sub-agent tool churn must not knock the parent session out of
+    /// `WaitingPermission`, or it would cancel a pending interactive prompt.
+    PreToolUse { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
+    PostToolUse { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
+    PostToolUseFailure { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
     Stop { session_id: String, cwd: Option<String>, response: Option<String> },
     StopFailure { session_id: String, cwd: Option<String> },
     SubagentStart { session_id: String, cwd: Option<String> },
@@ -303,7 +307,8 @@ async fn handle_pre_tool(
         .and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let input = raw.get("tool_input").or_else(|| raw.get("toolInput"))
         .map(|v| v.to_string()).unwrap_or_default();
-    let _ = state.tx.send(HookEvent::PreToolUse { session_id, tool, input, cwd });
+    let from_subagent = raw.get("agent_id").and_then(|v| v.as_str()).is_some();
+    let _ = state.tx.send(HookEvent::PreToolUse { session_id, tool, input, cwd, from_subagent });
     StatusCode::OK
 }
 
@@ -330,7 +335,8 @@ async fn handle_post_tool(
         .and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let input = raw.get("tool_input").or_else(|| raw.get("toolInput"))
         .map(|v| v.to_string()).unwrap_or_default();
-    let _ = state.tx.send(HookEvent::PostToolUse { session_id, tool, input, cwd });
+    let from_subagent = raw.get("agent_id").and_then(|v| v.as_str()).is_some();
+    let _ = state.tx.send(HookEvent::PostToolUse { session_id, tool, input, cwd, from_subagent });
     StatusCode::OK
 }
 
@@ -346,7 +352,8 @@ async fn handle_post_tool_failure(
         .and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let input = raw.get("tool_input").or_else(|| raw.get("toolInput"))
         .map(|v| v.to_string()).unwrap_or_default();
-    let _ = state.tx.send(HookEvent::PostToolUseFailure { session_id, tool, input, cwd });
+    let from_subagent = raw.get("agent_id").and_then(|v| v.as_str()).is_some();
+    let _ = state.tx.send(HookEvent::PostToolUseFailure { session_id, tool, input, cwd, from_subagent });
     StatusCode::OK
 }
 
@@ -732,10 +739,32 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         match event {
-            HookEvent::PreToolUse { session_id, tool, input, .. } => {
+            HookEvent::PreToolUse { session_id, tool, input, from_subagent, .. } => {
                 assert_eq!(session_id, "s1");
                 assert_eq!(tool, "Write");
                 assert!(input.contains("file.rs"));
+                assert!(!from_subagent, "no agent_id → main agent");
+            }
+            _ => panic!("wrong event type"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_tool_from_subagent_is_flagged() {
+        let (state, mut rx) = make_state();
+        let payload = serde_json::json!({
+            "session_id": "s1",
+            "agent_id": "a98df974b6f2a1c4c",
+            "agent_type": "general-purpose",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"}
+        });
+
+        handle_pre_tool(State(state), Json(payload)).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PreToolUse { from_subagent, .. } => {
+                assert!(from_subagent, "agent_id present → sub-agent origin");
             }
             _ => panic!("wrong event type"),
         }
