@@ -719,12 +719,17 @@ mod tests {
     }
 
     #[test]
-    fn exit_plan_mode_waits_even_when_auto_approve_is_on() {
+    fn auto_approve_waits_for_exit_plan_mode_but_not_for_side_effects() {
         // Auto-approving ExitPlanMode answers nothing: Claude Code keeps its
         // plan-approval prompt open in the terminal and only signals it via a
-        // later Notification, so the user got the sound with no popup. The
-        // session must enter WaitingPermission so the request is routed.
-        // No other test reads the auto-approve flag; restore it regardless.
+        // later Notification, so the user got the sound with no popup. It must
+        // enter WaitingPermission so the request is routed. A plain
+        // side-effect tool is the opposite: auto-approve really does resolve
+        // it, so it must not flicker into WaitingPermission or ring.
+        //
+        // Both directions live in one test on purpose: the auto-approve flag is
+        // process-wide, so two tests toggling it would race under the default
+        // parallel test runner.
         let previous = crate::auto_approve::is_enabled();
         crate::auto_approve::set_enabled(true);
 
@@ -738,21 +743,6 @@ mod tests {
             cwd: None,
             request_id: "plan-s1:req".into(),
         });
-        let sessions = rt.block_on(connector.discover_sessions());
-
-        crate::auto_approve::set_enabled(previous);
-        assert_eq!(sessions[0].state, SessionState::WaitingPermission);
-    }
-
-    #[test]
-    fn side_effect_tool_skips_waiting_when_auto_approve_is_on() {
-        // The flip side: a plain side-effect tool that really will be resolved
-        // by auto-approve must not flicker into WaitingPermission or ring.
-        let previous = crate::auto_approve::is_enabled();
-        crate::auto_approve::set_enabled(true);
-
-        let connector = ClaudeCodeConnector::new("/tmp");
-        let rt = tokio::runtime::Runtime::new().unwrap();
         connector.handle_hook_event(HookEvent::SessionStart { session_id: "auto-s1".into(), cwd: None });
         connector.handle_hook_event(HookEvent::PermissionRequest {
             session_id: "auto-s1".into(),
@@ -762,9 +752,15 @@ mod tests {
             request_id: "auto-s1:req".into(),
         });
         let sessions = rt.block_on(connector.discover_sessions());
+        let state_of = |id: &str| {
+            sessions.iter().find(|s| s.id == id).map(|s| s.state.clone())
+        };
+        let plan_state = state_of("plan-s1");
+        let side_effect_state = state_of("auto-s1");
 
         crate::auto_approve::set_enabled(previous);
-        assert_eq!(sessions[0].state, SessionState::Idle);
+        assert_eq!(plan_state, Some(SessionState::WaitingPermission));
+        assert_eq!(side_effect_state, Some(SessionState::Idle));
     }
 
     #[test]
