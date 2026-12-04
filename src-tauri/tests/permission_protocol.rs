@@ -1,9 +1,10 @@
 //! End-to-end protocol test against the real hook HTTP server.
 //!
-//! Spins up `start_hook_server` on an ephemeral port, then drives the two
+//! Spins up `start_hook_server` on an ephemeral port, then drives the three
 //! Claude-Code interactions that previously failed:
 //!   1. AskUserQuestion (PermissionRequest) → answered with updatedInput.answers
 //!   2. A normal tool (Bash) permission → allow / deny
+//!   3. ExitPlanMode approval → full updatedInput required by Claude Code
 //! and asserts the JSON returned to CC matches CC's PermissionRequest zod union.
 
 use std::collections::HashMap;
@@ -64,6 +65,159 @@ async fn resolve_pending(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no pending waiter appeared");
+}
+
+async fn permission_round_trip(
+    payload: serde_json::Value,
+    response: PermissionResponse,
+) -> serde_json::Value {
+    let (port, _rx, waiters) = boot().await;
+    let resolver = tokio::spawn(async move {
+        resolve_pending(&waiters, |_| response.clone()).await;
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/permission", port))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body = response.json().await.unwrap();
+    resolver.await.unwrap();
+    body
+}
+
+#[tokio::test]
+async fn exit_plan_mode_allow_returns_the_complete_original_input() {
+    // Arrange: a synthetic plan larger than the popup's display truncation.
+    const PLAN_SECTION_REPETITIONS: usize = 64;
+    let input = serde_json::json!({
+        "plan": "# Plan\n修复权限响应并验证。\n".repeat(PLAN_SECTION_REPETITIONS),
+        "planFilePath": "/tmp/permission-fixture-plan.md"
+    });
+    let payload = serde_json::json!({
+        "session_id": "plan-approval",
+        "hook_event_name": "PermissionRequest",
+        "permission_mode": "plan",
+        "tool_name": "ExitPlanMode",
+        "tool_input": input
+    });
+
+    // Act: the popup and IM both send a bare allow through the waiter.
+    let body = permission_round_trip(payload, PermissionResponse::allow()).await;
+
+    // Assert: interactive tools cannot complete approval without updatedInput.
+    assert_eq!(body, serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": { "behavior": "allow", "updatedInput": input }
+        }
+    }));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_allow_preserves_empty_input() {
+    let payload = serde_json::json!({
+        "session_id": "plan-empty",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {}
+    });
+
+    let body = permission_round_trip(payload, PermissionResponse::allow()).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "allow", "updatedInput": {}
+    }));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_allow_supports_camel_case_payload_fields() {
+    let payload = serde_json::json!({
+        "sessionId": "plan-camel-case",
+        "toolName": "ExitPlanMode",
+        "toolInput": { "plan": "# Camel-case plan" }
+    });
+
+    let body = permission_round_trip(payload, PermissionResponse::allow()).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "allow", "updatedInput": { "plan": "# Camel-case plan" }
+    }));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_allow_keeps_explicit_input_and_permission_updates() {
+    let payload = serde_json::json!({
+        "session_id": "plan-edited",
+        "tool_name": "ExitPlanMode",
+        "tool_input": { "plan": "# Original plan" }
+    });
+    let input = serde_json::json!({ "plan": "# User-edited plan" });
+    let permissions = vec![serde_json::json!({
+        "type": "setMode", "mode": "acceptEdits", "destination": "session"
+    })];
+    let response = PermissionResponse::allow_with(Some(input), Some(permissions));
+
+    let body = permission_round_trip(payload, response).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "allow",
+        "updatedInput": { "plan": "# User-edited plan" },
+        "updatedPermissions": [{
+            "type": "setMode", "mode": "acceptEdits", "destination": "session"
+        }]
+    }));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_allow_always_keeps_permission_updates_when_echoing_input() {
+    let payload = serde_json::json!({
+        "session_id": "plan-always",
+        "tool_name": "ExitPlanMode",
+        "tool_input": { "plan": "# Approved plan" }
+    });
+    let permissions = vec![serde_json::json!({
+        "type": "setMode", "mode": "acceptEdits", "destination": "session"
+    })];
+    let response = PermissionResponse::allow_with(None, Some(permissions));
+
+    let body = permission_round_trip(payload, response).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "allow", "updatedInput": { "plan": "# Approved plan" },
+        "updatedPermissions": [{
+            "type": "setMode", "mode": "acceptEdits", "destination": "session"
+        }]
+    }));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_deny_does_not_return_plan_input() {
+    let payload = serde_json::json!({
+        "session_id": "plan-denied",
+        "tool_name": "ExitPlanMode",
+        "tool_input": { "plan": "# Rejected plan" }
+    });
+
+    let body = permission_round_trip(payload, PermissionResponse::deny("Revise the plan")).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "deny", "message": "Revise the plan"
+    }));
+}
+
+#[tokio::test]
+async fn ask_user_question_bare_allow_does_not_synthesize_answers() {
+    let payload = serde_json::json!({
+        "session_id": "question-unanswered",
+        "tool_name": "AskUserQuestion",
+        "tool_input": { "questions": [{ "question": "Choose?" }] }
+    });
+
+    let body = permission_round_trip(payload, PermissionResponse::allow()).await;
+
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({ "behavior": "allow" }));
 }
 
 #[tokio::test]

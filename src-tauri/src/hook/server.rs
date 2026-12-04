@@ -95,6 +95,16 @@ impl PermissionResponse {
     pub fn deny(message: impl Into<String>) -> Self {
         PermissionResponse::Deny { message: Some(message.into()), interrupt: None }
     }
+
+    fn with_plan_input(self, tool: &str, input: Option<&serde_json::Value>) -> Self {
+        match self {
+            // Claude Code ignores a bare allow for interactive tools. Echo the
+            // complete plan input, but never synthesize AskUserQuestion answers.
+            Self::Allow { updated_input: None, updated_permissions }
+                if tool == "ExitPlanMode" => Self::allow_with(input.cloned(), updated_permissions),
+            response => response,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,9 +532,13 @@ async fn handle_permission(
     let waited_secs = crate::clarify_timeout::secs();
     let decision = match tokio::time::timeout(std::time::Duration::from_secs(waited_secs), rx).await {
         Ok(Ok(response)) => {
-            // respond_permission already removed the entry.
+            // respond_permission already removed the entry. Only explicit
+            // replies complete plan approval; keep timeout/cancellation as-is.
             cleanup.disarm();
-            response
+            response.with_plan_input(
+                &tool,
+                raw.get("tool_input").or_else(|| raw.get("toolInput")),
+            )
         }
         // Sender dropped: abandoned, not waited out. See handle_elicitation.
         Ok(Err(_)) => {
