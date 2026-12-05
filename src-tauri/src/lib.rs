@@ -304,15 +304,23 @@ pub fn run() {
                         if let Some(text) = prompt {
                             let eng = engine_for_hooks.lock().await;
                             let now = chrono::Utc::now().timestamp();
-                            eng.messages.insert(session_id, "cli", text, now).ok();
-                            eng.forward_to_platforms("claude-code", session_id, text).await;
+                            if is_task_notification(text) {
+                                // System-injected task notification, not user
+                                // input: record it as a system message so the
+                                // desktop history stays complete, but never
+                                // echo it to IM.
+                                eng.messages.insert(session_id, "system", text, now).ok();
+                            } else {
+                                eng.messages.insert(session_id, "cli", text, now).ok();
+                                eng.forward_to_platforms("claude-code", session_id, text).await;
+                            }
                             drop(eng);
                             let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
                                 "session_id": session_id,
                             }));
                         }
                     }
-                    if let HookEvent::Stop { ref session_id, ref response, .. } = event {
+                    if let HookEvent::Stop { ref session_id, ref response, from_subagent: false, .. } = event {
                         if let Some(text) = response {
                             let eng = engine_for_hooks.lock().await;
                             let now = chrono::Utc::now().timestamp();
@@ -515,12 +523,17 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-fn build_permission_card(tool: &str, input: &str, has_always: bool) -> serde_json::Value {
+/// Build a presentation-only permission card without changing the approval input.
+pub fn build_permission_card(tool: &str, input: &str, has_always: bool) -> serde_json::Value {
     let obj: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     let mut lines = Vec::new();
 
     fn truncate(s: &str, max: usize) -> String {
-        if s.len() <= max { s.to_string() } else { format!("{}...", &s[..max]) }
+        if s.len() <= max {
+            return s.to_string();
+        }
+        let end = (0..=max).rev().find(|&index| s.is_char_boundary(index)).unwrap_or(0);
+        format!("{}...", &s[..end])
     }
 
     match tool {
@@ -646,6 +659,19 @@ fn build_permission_card(tool: &str, input: &str, has_always: bool) -> serde_jso
     })
 }
 
+/// Task notifications are system-injected prompts wrapped in
+/// `<task-notification>...<task-id>...</task-notification>`. They are not
+/// user-authored input, so they must be treated as system messages and never
+/// echoed to IM. We match a leading opening tag as well as the id/closing tags
+/// anywhere so a notification is still caught if the wrapper is preceded by
+/// whitespace or the opening tag was trimmed.
+fn is_task_notification(text: &str) -> bool {
+    let head = text.trim_start();
+    head.starts_with("<task-notification>")
+        || text.contains("<task-id>")
+        || text.contains("</task-notification>")
+}
+
 fn truncate_middle(text: &str, keep: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= keep * 2 {
@@ -702,5 +728,36 @@ fn install_pi_extension() {
         }
     } else {
         tracing::info!("Pi extension up to date at {:?}", target);
+    }
+}
+
+#[cfg(test)]
+mod task_notification_tests {
+    use super::is_task_notification;
+
+    #[test]
+    fn detects_leading_opening_tag() {
+        assert!(is_task_notification("<task-notification>done</task-notification>"));
+    }
+
+    #[test]
+    fn detects_leading_tag_after_whitespace() {
+        assert!(is_task_notification("\n  <task-notification>done"));
+    }
+
+    #[test]
+    fn detects_task_id_tag_anywhere() {
+        assert!(is_task_notification("prefix <task-id>abc</task-id> suffix"));
+    }
+
+    #[test]
+    fn detects_closing_tag_anywhere() {
+        assert!(is_task_notification("... </task-notification>"));
+    }
+
+    #[test]
+    fn ignores_ordinary_prompt() {
+        assert!(!is_task_notification("please refactor the parser"));
+        assert!(!is_task_notification("mention <task> loosely without the tags"));
     }
 }

@@ -33,7 +33,7 @@ pub enum HookEvent {
     PreToolUse { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
     PostToolUse { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
     PostToolUseFailure { session_id: String, tool: String, input: String, cwd: Option<String>, from_subagent: bool },
-    Stop { session_id: String, cwd: Option<String>, response: Option<String> },
+    Stop { session_id: String, cwd: Option<String>, response: Option<String>, from_subagent: bool },
     StopFailure { session_id: String, cwd: Option<String> },
     SubagentStart { session_id: String, cwd: Option<String> },
     SubagentStop { session_id: String, cwd: Option<String> },
@@ -288,7 +288,11 @@ async fn handle_stop(
     let cwd = raw.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
     let response = raw.get("last_assistant_message").or_else(|| raw.get("response"))
         .and_then(|v| v.as_str()).map(|s| s.to_string());
-    let _ = state.tx.send(HookEvent::Stop { session_id, cwd, response });
+    // A Stop carrying `agent_id` originates from a sub-agent, not the main
+    // agent. Only the main agent finishing should ring the idle sound and be
+    // forwarded as the final answer; mirror the PreToolUse/PostToolUse guard.
+    let from_subagent = raw.get("agent_id").and_then(|v| v.as_str()).is_some();
+    let _ = state.tx.send(HookEvent::Stop { session_id, cwd, response, from_subagent });
     StatusCode::OK
 }
 
@@ -732,9 +736,33 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         match event {
-            HookEvent::Stop { session_id, cwd, .. } => {
+            HookEvent::Stop { session_id, cwd, from_subagent, .. } => {
                 assert_eq!(session_id, "test_sess");
                 assert_eq!(cwd, Some("/tmp/project".to_string()));
+                assert!(!from_subagent, "no agent_id → main agent stop");
+            }
+            _ => panic!("wrong event type"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_from_subagent_is_flagged() {
+        // A Stop carrying agent_id is a sub-agent finishing, not the main agent.
+        // It must be flagged so it neither rings the idle sound nor gets
+        // forwarded to IM as the final answer.
+        let (state, mut rx) = make_state();
+        let payload = serde_json::json!({
+            "session_id": "s1",
+            "agent_id": "a30278af497081387",
+            "last_assistant_message": "intermediate subagent note"
+        });
+
+        handle_stop(State(state), Json(payload)).await;
+
+        let event = rx.recv().await.unwrap();
+        match event {
+            HookEvent::Stop { from_subagent, .. } => {
+                assert!(from_subagent, "agent_id present → sub-agent stop");
             }
             _ => panic!("wrong event type"),
         }

@@ -94,8 +94,17 @@ impl ClaudeCodeConnector {
             HookEvent::SessionStart { session_id, cwd } => {
                 self.update_state(&session_id, SessionState::Idle, cwd);
             }
-            HookEvent::Stop { session_id, cwd, .. } => {
-                self.update_state(&session_id, SessionState::Idle, cwd);
+            HookEvent::Stop { session_id, cwd, from_subagent, .. } => {
+                // Only the main agent settling goes Idle (rings the finish
+                // sound). A sub-agent's Stop (agent_id present) shares the
+                // session_id, so treating it as Idle would ring mid-task and
+                // could cancel a pending prompt; keep the session Busy instead,
+                // exactly like SubagentStop.
+                if from_subagent {
+                    self.update_state_busy_unless_waiting(&session_id, cwd);
+                } else {
+                    self.update_state(&session_id, SessionState::Idle, cwd);
+                }
             }
             HookEvent::PromptSubmit { session_id, cwd, .. } => {
                 self.update_state(&session_id, SessionState::Busy, cwd);
@@ -243,6 +252,13 @@ impl ClaudeCodeConnector {
             sessions.keys().cloned().collect()
         };
 
+        // Set when a session file this cycle could not be read or parsed. Claude
+        // Code writes sessions/*.json non-atomically and can leave torn JSON,
+        // which is indistinguishable from "no file". The files are keyed by pid,
+        // not session_id, so a corrupt one can't be attributed to a specific
+        // session — we must not run the orphan cleanup below while blind.
+        let mut had_unreadable_file = false;
+
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -332,20 +348,42 @@ impl ClaudeCodeConnector {
                     );
                     let cwd = info.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                     self.update_state_from(&session_id, file_state, cwd, "reconcile");
+                } else {
+                    had_unreadable_file = true;
+                    tracing::warn!(
+                        "Reconcile: cannot parse session file {} (likely a torn non-atomic write), skipping orphan cleanup this cycle",
+                        path.display()
+                    );
                 }
+            } else {
+                had_unreadable_file = true;
+                tracing::warn!("Reconcile: cannot read session file {}", path.display());
             }
         }
 
-        // Remove sessions whose files no longer exist
-        for orphan_id in known_ids {
-            let mut sessions = self.sessions.write().unwrap();
-            if sessions.remove(&orphan_id).is_some() {
-                drop(sessions);
-                tracing::info!("Reconcile: session {} has no file, removed", orphan_id);
-                self.emit(AgentEvent::StateChange {
-                    session_id: orphan_id,
-                    state: SessionState::Idle,
-                });
+        // Remove sessions whose files no longer exist. Skipped entirely when any
+        // session file was unreadable this cycle: a corrupt file is
+        // indistinguishable from a missing one, so treating a live-but-corrupt
+        // session as an orphan would emit a spurious Idle ("session end" sound)
+        // and re-arriving hooks would re-add it — looping the sound every tick.
+        // The pid-liveness path above and the SessionEnd hook still reap
+        // sessions, so cleanup is only deferred, not lost.
+        if had_unreadable_file {
+            tracing::warn!(
+                "Reconcile: deferring orphan cleanup for {} session(s) due to an unreadable session file",
+                known_ids.len()
+            );
+        } else {
+            for orphan_id in known_ids {
+                let mut sessions = self.sessions.write().unwrap();
+                if sessions.remove(&orphan_id).is_some() {
+                    drop(sessions);
+                    tracing::info!("Reconcile: session {} has no file, removed", orphan_id);
+                    self.emit(AgentEvent::StateChange {
+                        session_id: orphan_id,
+                        state: SessionState::Idle,
+                    });
+                }
             }
         }
     }
@@ -826,5 +864,135 @@ mod tests {
             "discover_sessions must return index-ascending; indices were {:?}",
             sessions.iter().map(|s| s.index).collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn main_agent_stop_rings_but_subagent_stop_does_not() {
+        // Only the main agent settling may emit Idle (which rings the finish
+        // sound). A sub-agent Stop shares the session_id and must keep the
+        // session Busy, exactly like SubagentStop.
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        connector.subscribe(tx);
+
+        // Session is busy working.
+        connector.handle_hook_event(HookEvent::PromptSubmit {
+            session_id: "s1".into(), prompt: None, cwd: None,
+        });
+        while rx.try_recv().is_ok() {} // drain the Busy transition
+
+        // A sub-agent finishes: must NOT go Idle (no sound).
+        connector.handle_hook_event(HookEvent::Stop {
+            session_id: "s1".into(), cwd: None, response: None, from_subagent: true,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "a sub-agent Stop must not emit a state change (no idle sound)"
+        );
+
+        // The main agent finishes: goes Idle (rings once).
+        connector.handle_hook_event(HookEvent::Stop {
+            session_id: "s1".into(), cwd: None, response: None, from_subagent: false,
+        });
+        match rx.try_recv() {
+            Ok(AgentEvent::StateChange { session_id, state }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(state, SessionState::Idle);
+            }
+            other => panic!("expected StateChange to Idle, got {:?}", other),
+        }
+    }
+
+    // reconcile_from_files reads $HOME/.claude/sessions. HOME is process-wide, so
+    // the HOME-dependent tests below serialize on this lock to avoid racing under
+    // the parallel test runner.
+    static HOME_GUARD: Mutex<()> = Mutex::new(());
+
+    fn insert_session(connector: &ClaudeCodeConnector, id: &str, state: SessionState) {
+        connector.sessions.write().unwrap().insert(
+            id.to_string(),
+            PtyConnection {
+                session_id: id.to_string(),
+                state,
+                working_dir: None,
+                last_event: Instant::now(),
+            },
+        );
+    }
+
+    #[test]
+    fn reconcile_defers_orphan_cleanup_when_a_session_file_is_corrupt() {
+        // Reproduces the 238-spurious-sounds loop: a live session keeps sending
+        // hooks while its sessions/*.json is torn (invalid JSON). The orphan
+        // sweep must NOT drop it or ring the idle/"session end" sound.
+        let _guard = HOME_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        // A torn write: valid JSON followed by leftover tail bytes.
+        std::fs::write(
+            sessions_dir.join("40896.json"),
+            r#"{"pid":40896,"sessionId":"live-1","status":"busy"}14,"waitingFor":"x"}"#,
+        )
+        .unwrap();
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        connector.subscribe(tx);
+        insert_session(&connector, "live-1", SessionState::Busy);
+
+        connector.reconcile_from_files();
+
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert!(
+            connector.sessions.read().unwrap().contains_key("live-1"),
+            "a live session must survive reconcile while its file is corrupt"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no StateChange (idle sound) may be emitted for the corrupt-file cycle"
+        );
+    }
+
+    #[test]
+    fn reconcile_removes_orphan_when_files_are_readable() {
+        // When every file is readable, a session with no matching file is a real
+        // orphan (ended without a SessionEnd hook): remove it and emit Idle once.
+        let _guard = HOME_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+
+        let connector = ClaudeCodeConnector::new("/tmp");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        connector.subscribe(tx);
+        insert_session(&connector, "gone-1", SessionState::Busy);
+
+        connector.reconcile_from_files();
+
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert!(
+            !connector.sessions.read().unwrap().contains_key("gone-1"),
+            "an orphan with no file must be removed"
+        );
+        match rx.try_recv() {
+            Ok(AgentEvent::StateChange { session_id, state }) => {
+                assert_eq!(session_id, "gone-1");
+                assert_eq!(state, SessionState::Idle);
+            }
+            other => panic!("expected StateChange to Idle, got {:?}", other),
+        }
     }
 }

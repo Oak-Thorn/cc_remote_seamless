@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cc_remote_seamless_lib::build_permission_card;
 use cc_remote_seamless_lib::hook::server::{
     start_hook_server, HookEvent, PermissionResponse, PermissionWaiters,
 };
@@ -86,6 +87,90 @@ async fn permission_round_trip(
     let body = response.json().await.unwrap();
     resolver.await.unwrap();
     body
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn unicode_plan_card_approval_returns_the_complete_original_input() {
+    // Arrange: byte 150 falls inside a Chinese character, as in the real panic.
+    let plan = format!("{}情{}", "a".repeat(149), "\n中文计划🙂".repeat(64));
+    let input = serde_json::json!({ "plan": plan, "planFilePath": "/tmp/unicode-plan.md" });
+    let payload = serde_json::json!({
+        "session_id": "unicode-plan", "tool_name": "ExitPlanMode", "tool_input": input
+    });
+    let (port, mut events, waiters) = tokio::time::timeout(REQUEST_TIMEOUT, boot())
+        .await.expect("hook server did not start");
+    let request = tokio::spawn(async move {
+        reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().unwrap()
+            .post(format!("http://127.0.0.1:{}/permission", port))
+            .json(&payload).send().await.unwrap()
+            .error_for_status().unwrap().json::<serde_json::Value>().await.unwrap()
+    });
+
+    // Act: present the actual hook event before approving its exact waiter.
+    let event = tokio::time::timeout(REQUEST_TIMEOUT, events.recv())
+        .await.expect("permission event timed out").expect("hook event channel closed");
+    let HookEvent::PermissionRequest { tool, input: card_input, request_id, .. } = event else {
+        panic!("expected a permission request");
+    };
+    let card = build_permission_card(&tool, &card_input, false);
+    assert_eq!(card["header"]["title"]["content"], "Permission Request: ExitPlanMode");
+    assert_eq!(card["elements"][0]["content"], format!(
+        "**plan:** {}...\n**planFilePath:** /tmp/unicode-plan.md", "a".repeat(149)
+    ));
+    let entry = waiters.lock().await.remove(&request_id).expect("request waiter missing");
+    entry.sender.send(PermissionResponse::allow()).expect("approval receiver closed");
+    let body = tokio::time::timeout(REQUEST_TIMEOUT, request)
+        .await.expect("approval HTTP request timed out").expect("request task failed");
+
+    // Assert: the card preview never replaces or truncates the approved input.
+    assert_eq!(body["hookSpecificOutput"]["decision"], serde_json::json!({
+        "behavior": "allow", "updatedInput": input
+    }));
+}
+
+#[test]
+fn permission_cards_keep_byte_budgets_and_valid_unicode_previews() {
+    const COMMAND_BYTES: usize = 300;
+    const CONTENT_BYTES: usize = 200;
+    const FIELD_BYTES: usize = 150;
+    let cases = [
+        ("Bash", "command", COMMAND_BYTES, "**Command**\n```\n", "\n```"),
+        ("Write", "content", CONTENT_BYTES, "**Content**\n```\n", "\n```"),
+        ("Read", "content", CONTENT_BYTES, "**Content**\n```\n", "\n```"),
+        ("Edit", "old_string", FIELD_BYTES, "**Replace**\n```\n", "\n```"),
+        ("Edit", "new_string", FIELD_BYTES, "**With**\n```\n", "\n```"),
+        ("ExitPlanMode", "plan", FIELD_BYTES, "**plan:** ", ""),
+    ];
+    for (tool, field, budget, before, after) in cases {
+        // Arrange: independent expected prefixes for unchanged and crossing cases.
+        let exact = "a".repeat(budget);
+        let prefix = "a".repeat(budget - 1);
+        let fixtures = [
+            (String::new(), String::new()),
+            ("中文🙂".to_string(), "中文🙂".to_string()),
+            (exact.clone(), exact.clone()),
+            (format!("{}z", exact), format!("{}...", exact)),
+            (format!("{}情tail", prefix), format!("{}...", prefix)),
+            (format!("{}🙂tail", prefix), format!("{}...", prefix)),
+        ];
+        for (text, preview) in fixtures {
+            let input = serde_json::json!({ (field): text }).to_string();
+            // Act: render the production card, not the private truncation helper.
+            let card = build_permission_card(tool, &input, false);
+            // Assert: the rendered prefix and existing formatting stay intact.
+            assert_eq!(card["elements"][0]["content"], format!("{}{}{}", before, preview, after),
+                "tool={} input={}", tool, input);
+        }
+    }
+}
+
+#[test]
+fn permission_card_fallback_keeps_unicode_safe_text() {
+    let prefix = "a".repeat(299);
+    let card = build_permission_card("UnknownTool", &format!("{}🙂tail", prefix), false);
+    assert_eq!(card["elements"][0]["content"], format!("{}...", prefix));
 }
 
 #[tokio::test]

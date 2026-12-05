@@ -414,11 +414,24 @@ async fn detect_terminal_app(pid: i32) -> Option<String> {
 #[tauri::command]
 pub async fn open_terminal(session_id: String) -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|e| format!("HOME not set: {}", e))?;
-    let sessions_dir = std::path::Path::new(&home).join(".claude").join("sessions");
 
-    // Find PID from session files
+    // Find PID from session files. Pi sessions register their pid under
+    // ~/.cc-remote/pi-sessions/<session_id>.json, while claude-code sessions
+    // live in ~/.claude/sessions/. Without the pi branch the lookup below only
+    // ever scanned the claude dir, so "open terminal" from the popup silently
+    // failed for every pi session.
     let mut target_pid: Option<i32> = None;
-    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+    if session_id.starts_with("pi-") {
+        let reg = std::path::Path::new(&home)
+            .join(".cc-remote")
+            .join("pi-sessions")
+            .join(format!("{}.json", session_id));
+        if let Ok(content) = std::fs::read_to_string(&reg) {
+            if let Ok(info) = serde_json::from_str::<serde_json::Value>(&content) {
+                target_pid = info.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
+            }
+        }
+    } else if let Ok(entries) = std::fs::read_dir(std::path::Path::new(&home).join(".claude").join("sessions")) {
         for entry in entries.flatten() {
             if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;

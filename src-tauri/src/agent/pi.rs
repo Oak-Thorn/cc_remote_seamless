@@ -125,7 +125,11 @@ impl PiConnector {
             };
             let session_id = info.get("session_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let pid = info.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
-            let alive = pid.map(|p| p > 0 && process_alive(p)).unwrap_or(false);
+            // Require the pid to actually be a live `pi` process, not merely
+            // alive: a long-lived pi-web `next-server` that loaded this
+            // extension days ago (or a recycled pid) would otherwise be counted
+            // as an open session forever.
+            let alive = pid.map(|p| p > 0 && is_pi_process(p)).unwrap_or(false);
             if !alive || session_id.is_empty() {
                 let _ = std::fs::remove_file(&path);
                 continue;
@@ -138,15 +142,15 @@ impl PiConnector {
     }
 
     pub fn reap_stale(&self) {
-        // Mirror claude_code's reconcile: only reap a session once its process
-        // has actually exited. A quiet-but-alive session is still a live
-        // session — removing it on an idle timeout wrongly dropped the active
-        // session and emitted a spurious Idle, replaying the finish sound long
-        // after the agent was really done.
+        // Reap a session once its pid is no longer a live `pi` process. We do
+        // not use an idle timeout (that wrongly dropped quiet-but-alive real
+        // sessions and replayed the finish sound). Checking for a live *pi*
+        // process — rather than any live pid — also drops entries whose pid was
+        // recycled or that belong to a non-CLI process (e.g. a pi-web server).
         let stale: Vec<String> = {
             let sessions = self.sessions.read().unwrap();
             sessions.iter()
-                .filter(|(_, s)| s.pid.map(|p| !process_alive(p)).unwrap_or(false))
+                .filter(|(_, s)| s.pid.map(|p| !is_pi_process(p)).unwrap_or(false))
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -207,6 +211,39 @@ impl AgentConnector for PiConnector {
 
     fn rediscover(&self) {
         self.discover_existing_sessions();
+    }
+}
+
+/// True when `pid` is alive *and* is actually a `pi` process. This guards the
+/// session list against pid reuse and against unrelated long-lived processes
+/// that once loaded the cc-remote extension (e.g. a pi-web `next-server` that
+/// registered a session and never exits) being reported as open pi sessions.
+fn is_pi_process(pid: i32) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        match std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let comm = String::from_utf8_lossy(&o.stdout);
+                let first = comm.trim().split_whitespace().next().unwrap_or("");
+                let base = std::path::Path::new(first)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(first);
+                base == "pi"
+            }
+            // If ps can't tell us, don't wrongly drop a session we know is alive.
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
