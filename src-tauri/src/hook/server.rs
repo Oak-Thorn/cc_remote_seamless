@@ -56,7 +56,7 @@ pub enum HookEvent {
     PiPreToolUse { session_id: String, tool: String, input: String, cwd: Option<String> },
     PiPostToolUse { session_id: String, tool: String, input: String, is_error: bool, cwd: Option<String> },
     PiPermissionRequest { session_id: String, tool: String, input: String, cwd: Option<String>, request_id: String },
-    PiStop { session_id: String, cwd: Option<String> },
+    PiStop { session_id: String, cwd: Option<String>, response: Option<String> },
     PiAgentStart { session_id: String, cwd: Option<String> },
     PiPreCompact { session_id: String, cwd: Option<String> },
     PiPostCompact { session_id: String, cwd: Option<String> },
@@ -676,8 +676,15 @@ async fn handle_pi_stop(
 ) -> StatusCode {
     let session_id = raw.get("session_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let cwd = raw.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // The main agent's final answer, mirroring Claude Code's Stop hook. Absent
+    // from older installed extensions, and empty when a run ends on a tool
+    // call — neither is an answer worth pushing.
+    let response = raw.get("last_assistant_message").or_else(|| raw.get("response"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     info!("Pi Stop: session={}", session_id);
-    let _ = state.tx.send(HookEvent::PiStop { session_id, cwd });
+    let _ = state.tx.send(HookEvent::PiStop { session_id, cwd, response });
     StatusCode::OK
 }
 
@@ -765,6 +772,63 @@ mod tests {
                 assert!(from_subagent, "agent_id present → sub-agent stop");
             }
             _ => panic!("wrong event type"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_stop_carries_the_last_assistant_message() {
+        let (state, mut rx) = make_state();
+        let payload = serde_json::json!({
+            "session_id": "pi-1",
+            "cwd": "/tmp/project",
+            "last_assistant_message": "final answer"
+        });
+
+        handle_pi_stop(State(state), Json(payload)).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PiStop { session_id, cwd, response } => {
+                assert_eq!(session_id, "pi-1");
+                assert_eq!(cwd, Some("/tmp/project".to_string()));
+                assert_eq!(response, Some("final answer".to_string()));
+            }
+            other => panic!("expected PiStop, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_stop_without_a_message_has_no_response() {
+        // An older installed extension posts only session_id/cwd.
+        let (state, mut rx) = make_state();
+        let payload = serde_json::json!({
+            "session_id": "pi-1",
+            "cwd": "/tmp/project"
+        });
+
+        handle_pi_stop(State(state), Json(payload)).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PiStop { response, .. } => assert_eq!(response, None),
+            other => panic!("expected PiStop, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_stop_treats_an_empty_message_as_no_response() {
+        // A run that ends on a tool call has no final text; an empty string
+        // must not be pushed to IM as if it were an answer.
+        let (state, mut rx) = make_state();
+        let payload = serde_json::json!({
+            "session_id": "pi-1",
+            "cwd": "/tmp/project",
+            "last_assistant_message": ""
+        });
+
+        handle_pi_stop(State(state), Json(payload)).await;
+
+        match rx.recv().await.unwrap() {
+            HookEvent::PiStop { response, .. } => assert_eq!(response, None),
+            other => panic!("expected PiStop, got {:?}", other),
         }
     }
 

@@ -10,7 +10,7 @@ use super::store::MessageStore;
 pub enum SlashResult {
     Reply(String),
     /// Inject `text` into the bound session. `receipt` is sent to the user
-    /// after a successful injection (window label + any active-drift warning).
+    /// after a successful injection (window label).
     Inject { text: String, receipt: String },
     BindingChanged { reply: String, session_id: String },
     Noop,
@@ -59,25 +59,33 @@ pub async fn execute(
                 None => return SlashResult::Reply("No session bound. Use /switch <id> or /radar first.".to_string()),
             };
             // Resolve the target session's working dir for a readable label,
-            // and reject if it is currently busy.
+            // and note whether it is still working.
             let mut working_dir = None;
             let mut index = 0u32;
+            let mut is_busy = false;
             if let Some(agent) = agents.get(&binding.agent_id) {
                 for s in agent.discover_sessions().await {
                     if s.id == binding.session_id {
-                        if s.state == crate::agent::SessionState::Busy {
-                            return SlashResult::Reply(busy_reply(
-                                s.index, &s.id, s.working_dir.as_deref(),
-                            ));
-                        }
+                        is_busy = s.state == crate::agent::SessionState::Busy;
                         working_dir = s.working_dir.clone();
                         index = s.index;
                     }
                 }
             }
-            let receipt = build_send_receipt(chat_id, &binding.session_id, working_dir.as_deref(), index, bindings);
+            let target_label = super::label::indexed_label(index, &binding.session_id, working_dir.as_deref());
+            // Drift: hook events moved active away from the window this chat
+            // last routed to. The prompt was aimed at the other window, so it
+            // is not sent at all — only hinted — until the user re-aims with
+            // /switch. Checked before busy: a drifted-to window is usually the
+            // busy one, and "busy" would hide that nothing was sent.
+            if let Some(prev) = bindings.get_last_routed(chat_id).filter(|prev| *prev != binding.session_id) {
+                return SlashResult::Reply(drift_reply(&prev, &target_label));
+            }
+            if is_busy {
+                return SlashResult::Reply(busy_reply(index, &binding.session_id, working_dir.as_deref()));
+            }
             bindings.set_last_routed(chat_id, &binding.session_id);
-            SlashResult::Inject { text: args.to_string(), receipt }
+            SlashResult::Inject { text: args.to_string(), receipt: format!("→ {} 已发送", target_label) }
         }
         "/t" => { info!("Test message from Feishu: {}", args); SlashResult::Reply("ok".to_string()) }
         "/allow" => resolve_permission(chat_id, bindings, permission_waiters, "allow").await,
@@ -214,6 +222,9 @@ async fn pin(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, agents: &H
         None => super::label::window_label(&binding.session_id, None),
     };
     bindings.set_pinned(chat_id, true);
+    // Pinning the current window is the user re-aiming at it: make it the
+    // drift baseline, or the next /p would read the pin as a drift.
+    bindings.set_last_routed(chat_id, &binding.session_id);
     SlashResult::Reply(format!("📌 已固定 {}\nhook 事件不再漂移 active，用 /unpin 解除", label))
 }
 
@@ -246,31 +257,17 @@ async fn find_session(
     agent.discover_sessions().await.into_iter().find(|s| s.id == session_id)
 }
 
-/// Build the receipt shown after a successful `/p`. Confirms which window the
-/// prompt is going to, and — when the active session has drifted away from the
-/// one this chat last routed to — warns the user before the prompt lands on an
-/// unexpected window.
-fn build_send_receipt(
-    chat_id: &str,
-    target_session: &str,
-    target_dir: Option<&str>,
-    target_index: u32,
-    bindings: &Arc<BindingStore>,
-) -> String {
-    let target_label = super::label::indexed_label(target_index, target_session, target_dir);
-    match bindings.get_last_routed(chat_id) {
-        Some(prev) if prev != target_session => {
-            let prev_label = super::label::window_label(&prev, None);
-            format!(
-                "⚠️ active 已从 [{}] 漂移到 [{}]\n本次将发往 {}。如需回到原窗口请 /switch {}",
-                prev_label,
-                target_label,
-                target_label,
-                &prev.chars().take(6).collect::<String>(),
-            )
-        }
-        _ => format!("→ {} 已发送", target_label),
-    }
+/// The `/p` reply when the active session has drifted away from the window
+/// this chat last routed a prompt to. Nothing is sent: landing the prompt on
+/// a window the user did not aim at is exactly what this guards against, so
+/// the hint is all they get until they `/switch` to re-aim.
+fn drift_reply(prev_session: &str, target_label: &str) -> String {
+    format!(
+        "⚠️ active 已从 [{}] 漂移到 [{}]\n本次未发送。如需回到原窗口请 /switch {}",
+        super::label::window_label(prev_session, None),
+        target_label,
+        &prev_session.chars().take(6).collect::<String>(),
+    )
 }
 
 fn full(chat_id: &str, bindings: &Arc<BindingStore>) -> SlashResult {
@@ -881,6 +878,226 @@ mod tests {
             }
         });
     }
+
+    /// A claude-code agent holding the given sessions; `true` makes the
+    /// session Busy (PromptSubmit), `false` Idle (SessionStart).
+    fn cc_agent_with(
+        sessions: &[(&str, bool)],
+    ) -> (Arc<crate::ClaudeCodeConnector>, HashMap<String, Arc<dyn AgentConnector>>) {
+        let connector = Arc::new(crate::ClaudeCodeConnector::new("/tmp"));
+        for (id, busy) in sessions {
+            let event = if *busy {
+                crate::hook::server::HookEvent::PromptSubmit {
+                    session_id: (*id).into(),
+                    prompt: None,
+                    cwd: Some("/tmp/proj".into()),
+                }
+            } else {
+                crate::hook::server::HookEvent::SessionStart {
+                    session_id: (*id).into(),
+                    cwd: Some("/tmp/proj".into()),
+                }
+            };
+            connector.handle_hook_event(event);
+        }
+        let agents: HashMap<String, Arc<dyn AgentConnector>> =
+            HashMap::from([("claude-code".to_string(), connector.clone() as Arc<dyn AgentConnector>)]);
+        (connector, agents)
+    }
+
+    async fn run_slash(
+        chat_id: &str,
+        text: &str,
+        bindings: &Arc<BindingStore>,
+        agents: &HashMap<String, Arc<dyn AgentConnector>>,
+    ) -> SlashResult {
+        let waiters: crate::hook::server::PermissionWaiters =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let messages = Arc::new(
+            super::MessageStore::open_in_memory().expect("in-memory store"),
+        );
+        execute(text, chat_id, bindings, agents, &waiters, &messages).await
+    }
+
+    #[test]
+    fn p_on_drift_only_warns_and_sends_nothing() {
+        // Hook events moved active to target-bbbbbb while the chat last routed
+        // to origin-aaaaaa. The prompt must not land on the drifted-to window.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("origin-aaaaaa", false), ("target-bbbbbb", false)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "origin-aaaaaa");
+
+            let result = run_slash("chat-1", "/p hello", &bindings, &agents).await;
+
+            match result {
+                SlashResult::Reply(text) => {
+                    assert!(text.contains("漂移"), "the hint must name the drift: {}", text);
+                    assert!(text.contains("未发送"), "the hint must say nothing was sent: {}", text);
+                    assert!(text.contains("#origin"), "the hint must name the window it was aimed at: {}", text);
+                    assert!(text.contains("#target"), "the hint must name the window active drifted to: {}", text);
+                    assert!(!text.contains("已发送"), "the hint must not claim the prompt was sent: {}", text);
+                }
+                _ => panic!("a drifted /p must reply with the hint, not inject"),
+            }
+            assert_eq!(
+                bindings.get_last_routed("chat-1").as_deref(),
+                Some("origin-aaaaaa"),
+                "a refused prompt must not re-baseline the drift"
+            );
+        });
+    }
+
+    #[test]
+    fn p_without_drift_injects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("origin-aaaaaa", false), ("target-bbbbbb", false)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "target-bbbbbb");
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Inject { text, receipt } => {
+                    assert_eq!(text, "hello");
+                    assert!(receipt.contains("已发送"), "receipt: {}", receipt);
+                    assert!(receipt.contains("#target"), "receipt must name the window: {}", receipt);
+                }
+                _ => panic!("expected Inject"),
+            }
+        });
+    }
+
+    #[test]
+    fn p_without_a_routing_baseline_injects() {
+        // The very first /p has nothing to compare against: not a drift.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("target-bbbbbb", false)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Inject { text, .. } => assert_eq!(text, "hello"),
+                _ => panic!("expected Inject"),
+            }
+            assert_eq!(
+                bindings.get_last_routed("chat-1").as_deref(),
+                Some("target-bbbbbb"),
+                "a sent prompt becomes the new baseline"
+            );
+        });
+    }
+
+    #[test]
+    fn p_drift_hint_wins_over_a_busy_target() {
+        // A drifted-to window is usually the busy one (that is what moved
+        // active), and "busy" would hide the fact that nothing was sent.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("origin-aaaaaa", false), ("target-bbbbbb", true)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "origin-aaaaaa");
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Reply(text) => {
+                    assert!(text.contains("漂移"), "expected the drift hint, got: {}", text);
+                    assert!(!text.contains("正忙"), "the drift hint must win over busy: {}", text);
+                }
+                _ => panic!("a drifted /p must reply with the hint, not inject"),
+            }
+        });
+    }
+
+    #[test]
+    fn p_on_a_busy_target_without_drift_still_reports_busy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("target-bbbbbb", true)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "target-bbbbbb");
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Reply(text) => assert!(text.contains("正忙"), "expected busy reply, got: {}", text),
+                _ => panic!("expected Reply"),
+            }
+        });
+    }
+
+    #[test]
+    fn switching_to_the_drifted_session_lets_the_next_p_through() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("origin-aaaaaa", false), ("target-bbbbbb", false)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "origin-aaaaaa");
+
+            switch("target-bbbbbb", "chat-1", &bindings, &agents).await;
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Inject { text, .. } => assert_eq!(text, "hello"),
+                _ => panic!("expected Inject after an explicit /switch"),
+            }
+        });
+    }
+
+    #[test]
+    fn pinning_the_current_session_lets_the_next_p_through() {
+        // `/pin` with no argument is the user saying "stay on this window":
+        // that is a re-aim, not a drift, so the next /p must go through.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, agents) = cc_agent_with(&[("origin-aaaaaa", false), ("target-bbbbbb", false)]);
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "target-bbbbbb");
+            bindings.set_last_routed("chat-1", "origin-aaaaaa");
+
+            match run_slash("chat-1", "/pin", &bindings, &agents).await {
+                SlashResult::Reply(_) => {}
+                _ => panic!("expected Reply"),
+            }
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Inject { text, .. } => assert_eq!(text, "hello"),
+                _ => panic!("expected Inject after /pin"),
+            }
+        });
+    }
+
+    #[test]
+    fn changing_agent_lets_the_next_p_through() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, mut agents) = cc_agent_with(&[("origin-aaaaaa", false)]);
+            let pi = Arc::new(crate::PiConnector::new());
+            pi.handle_hook_event(crate::hook::server::HookEvent::PiSessionStart {
+                session_id: "pi-1".into(),
+                cwd: Some("/tmp/pi_proj".into()),
+                pid: None,
+                inject_port: None,
+            });
+            agents.insert("pi".to_string(), pi as Arc<dyn AgentConnector>);
+
+            let bindings = Arc::new(BindingStore::new());
+            bindings.bind("chat-1", "claude-code", "origin-aaaaaa");
+            bindings.set_last_routed("chat-1", "origin-aaaaaa");
+
+            match run_slash("chat-1", "/change pi", &bindings, &agents).await {
+                SlashResult::BindingChanged { .. } => {}
+                _ => panic!("expected BindingChanged"),
+            }
+
+            match run_slash("chat-1", "/p hello", &bindings, &agents).await {
+                SlashResult::Inject { text, .. } => assert_eq!(text, "hello"),
+                _ => panic!("expected Inject after /change"),
+            }
+        });
+    }
 }
 
 async fn clear_input(chat_id: &str, bindings: &Arc<BindingStore>, agents: &HashMap<String, Arc<dyn AgentConnector>>) -> SlashResult {
@@ -948,15 +1165,18 @@ async fn change_agent(args: &str, chat_id: &str, bindings: &Arc<BindingStore>, a
     if !agents.contains_key(target) {
         return SlashResult::Reply(format!("Agent not found: {}\nAvailable: {}", target, agents.keys().cloned().collect::<Vec<_>>().join(", ")));
     }
-    // Rebind to first session of the new agent
+    // Rebind to first session of the new agent. An explicit /change is a
+    // re-aim, so it also resets the drift baseline /p compares against.
     let agent = &agents[target];
     let sessions = agent.discover_sessions().await;
     if let Some(first) = sessions.first() {
         bindings.bind(chat_id, target, &first.id);
+        bindings.set_last_routed(chat_id, &first.id);
         let reply = format!("Switched to agent: {}\nSession: {} ({})", target, first.id, first.working_dir.clone().unwrap_or_default());
         SlashResult::BindingChanged { reply, session_id: first.id.clone() }
     } else {
         bindings.bind(chat_id, target, "");
+        bindings.set_last_routed(chat_id, "");
         SlashResult::Reply(format!("Switched to agent: {} (no active sessions)", target))
     }
 }

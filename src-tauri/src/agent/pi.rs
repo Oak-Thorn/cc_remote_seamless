@@ -57,7 +57,7 @@ impl PiConnector {
                 }
                 self.emit(AgentEvent::PermissionRequest { session_id, tool, input });
             }
-            HookEvent::PiStop { session_id, cwd } => {
+            HookEvent::PiStop { session_id, cwd, .. } => {
                 self.upsert(&session_id, SessionState::Idle, cwd, None, None);
             }
             HookEvent::PiAgentStart { session_id, cwd } => {
@@ -391,7 +391,7 @@ mod tests {
 
         // Send PiStop — should transition to Idle
         connector.handle_hook_event(HookEvent::PiStop {
-            session_id: "s1".into(), cwd: None,
+            session_id: "s1".into(), cwd: None, response: None,
         });
 
         let event = rx.try_recv().expect("should emit StateChange to Idle");

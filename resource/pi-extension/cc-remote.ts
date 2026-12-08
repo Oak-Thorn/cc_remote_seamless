@@ -46,6 +46,21 @@ async function post(endpoint: string, body: unknown, timeoutMs = 5000): Promise<
   }
 }
 
+/**
+ * Plain text of an agent message. `content` is either a string or a list of
+ * blocks, of which only `text` blocks count: thinking and tool calls are
+ * dropped, matching Claude Code's `last_assistant_message`.
+ */
+function extractText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block: any) => block?.type === "text" && typeof block.text === "string")
+    .map((block: any) => block.text)
+    .join("")
+    .trim();
+}
+
 function startInjectServer(pi: ExtensionAPI): number {
   const server = http.createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/inject") {
@@ -134,8 +149,22 @@ export default function (pi: ExtensionAPI) {
     return { action: "continue" };
   });
 
+  // Text of the latest assistant message of the current run. A tool-calling
+  // turn ends with several assistant messages, so this is overwritten on each
+  // one and `agent_settled` reports the last — the same thing Claude Code's
+  // Stop hook carries as `last_assistant_message`. An assistant message with
+  // no text clears it, so a run that ends on a tool call reports no answer
+  // instead of an intermediate message.
+  let lastAssistantText = "";
+
   pi.on("agent_start", async () => {
+    lastAssistantText = "";
     post("/pi/agent_start", { session_id: SESSION_ID, cwd });
+  });
+
+  pi.on("message_end", async (event: any) => {
+    if (event.message?.role !== "assistant") return;
+    lastAssistantText = extractText(event.message.content);
   });
 
   // Fire the "finished" signal only when Pi will not continue running
@@ -144,7 +173,9 @@ export default function (pi: ExtensionAPI) {
   // sound repeat mid-task; `agent_settled` fires once when the main agent is
   // truly done.
   pi.on("agent_settled", async () => {
-    post("/pi/stop", { session_id: SESSION_ID, cwd });
+    const text = lastAssistantText;
+    lastAssistantText = "";
+    post("/pi/stop", { session_id: SESSION_ID, cwd, last_assistant_message: text });
   });
 
   pi.on("tool_call", async (event: any) => {

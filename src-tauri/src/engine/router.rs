@@ -15,7 +15,7 @@ pub struct BindingStore {
     /// Per-chat record of the session the user last *routed a prompt to*
     /// (via `/p` or `/switch`). Distinct from the live binding, which drifts
     /// on every hook event — this is the baseline used to detect that drift
-    /// and warn the user before a prompt lands on an unexpected window.
+    /// and refuse a prompt that would land on an unexpected window.
     last_routed: RwLock<HashMap<String, String>>,
 }
 
@@ -67,18 +67,24 @@ impl BindingStore {
         }
     }
 
+    /// Pin the chat bound to `session_id` (or, when none is, the first chat
+    /// found) to that session. Pinning is an explicit re-aim, so it also
+    /// becomes the chat's routing baseline — `/p` must not read it as a drift.
     pub fn bind_pinned_session(&self, session_id: &str) {
         let mut map = self.bindings.write().unwrap();
-        for (_, binding) in map.iter_mut() {
+        let mut last_routed = self.last_routed.write().unwrap();
+        for (chat_id, binding) in map.iter_mut() {
             if binding.session_id == session_id {
                 binding.pinned = true;
+                last_routed.insert(chat_id.clone(), session_id.to_string());
                 return;
             }
         }
         // If no existing binding points to this session, pin the first one found
-        if let Some((_, binding)) = map.iter_mut().next() {
+        if let Some((chat_id, binding)) = map.iter_mut().next() {
             binding.session_id = session_id.to_string();
             binding.pinned = true;
+            last_routed.insert(chat_id.clone(), session_id.to_string());
         }
     }
 
@@ -210,5 +216,33 @@ mod tests {
         store.set_pinned("chat_1", true);
         store.bind("chat_1", "claude", "sess_b");
         assert!(!store.is_pinned("chat_1"));
+    }
+
+    #[test]
+    fn pinning_the_bound_session_makes_it_the_routing_baseline() {
+        // Hook events drifted the chat to sess_b. Pinning it from the desktop
+        // widget is the user re-aiming at sess_b, so /p must not read it as a
+        // drift and refuse.
+        let store = BindingStore::new();
+        store.bind("chat_1", "claude", "sess_a");
+        store.set_last_routed("chat_1", "sess_a");
+        store.bind("chat_1", "claude", "sess_b");
+
+        store.bind_pinned_session("sess_b");
+
+        assert!(store.is_pinned("chat_1"));
+        assert_eq!(store.get_last_routed("chat_1"), Some("sess_b".to_string()));
+    }
+
+    #[test]
+    fn pinning_an_unbound_session_repoints_and_rebaselines() {
+        let store = BindingStore::new();
+        store.bind("chat_1", "claude", "sess_a");
+        store.set_last_routed("chat_1", "sess_a");
+
+        store.bind_pinned_session("sess_c");
+
+        assert_eq!(store.get("chat_1").unwrap().session_id, "sess_c");
+        assert_eq!(store.get_last_routed("chat_1"), Some("sess_c".to_string()));
     }
 }

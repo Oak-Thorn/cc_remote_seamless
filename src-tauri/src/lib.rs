@@ -304,15 +304,14 @@ pub fn run() {
                         if let Some(text) = prompt {
                             let eng = engine_for_hooks.lock().await;
                             let now = chrono::Utc::now().timestamp();
-                            if is_task_notification(text) {
-                                // System-injected task notification, not user
-                                // input: record it as a system message so the
-                                // desktop history stays complete, but never
-                                // echo it to IM.
+                            if is_system_injected_prompt(text) {
+                                // System-injected prompt, not user input: record
+                                // it as a system message so the desktop history
+                                // stays complete, but never echo it to IM.
                                 eng.messages.insert(session_id, "system", text, now).ok();
                             } else {
                                 eng.messages.insert(session_id, "cli", text, now).ok();
-                                eng.forward_to_platforms("claude-code", session_id, text).await;
+                                eng.forward_user_prompt("claude-code", session_id, text).await;
                             }
                             drop(eng);
                             let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
@@ -323,15 +322,7 @@ pub fn run() {
                     if let HookEvent::Stop { ref session_id, ref response, from_subagent: false, .. } = event {
                         if let Some(text) = response {
                             let eng = engine_for_hooks.lock().await;
-                            let now = chrono::Utc::now().timestamp();
-                            eng.messages.insert(session_id, "agent", text, now).ok();
-                            eng.bindings.store_last_output_for_session("claude-code", session_id, text);
-                            if let Some(chat_id) = eng.bindings.find_chat_for_session("claude-code", session_id) {
-                                if !eng.bindings.is_muted(&chat_id) {
-                                    let display_text = truncate_middle(text, 200);
-                                    eng.forward_to_platforms("claude-code", session_id, &display_text).await;
-                                }
-                            }
+                            eng.forward_final_output("claude-code", session_id, text).await;
                             drop(eng);
                             let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
                                 "session_id": session_id,
@@ -367,11 +358,24 @@ pub fn run() {
                         let eng = engine_for_hooks.lock().await;
                         let now = chrono::Utc::now().timestamp();
                         eng.messages.insert(session_id, "cli", text, now).ok();
-                        eng.forward_to_platforms("pi", session_id, text).await;
+                        eng.forward_user_prompt("pi", session_id, text).await;
                         drop(eng);
                         let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
                             "session_id": session_id,
                         }));
+                    }
+                    if let HookEvent::PiStop { ref session_id, ref response, .. } = event {
+                        // Pi's agent_settled is the counterpart of Claude Code's
+                        // Stop: the main agent is done and will not continue on
+                        // its own, so its last text is the final answer.
+                        if let Some(text) = response {
+                            let eng = engine_for_hooks.lock().await;
+                            eng.forward_final_output("pi", session_id, text).await;
+                            drop(eng);
+                            let _ = handle_for_hooks.emit("messages-updated", serde_json::json!({
+                                "session_id": session_id,
+                            }));
+                        }
                     }
                     if let HookEvent::PermissionTimedOut { ref session_id, agent_id, ref tool, ref summary, waited_secs } = event {
                         // 静默自动放行是 2026-07-28 那类"消息消失"问题的同型：
@@ -659,20 +663,25 @@ pub fn build_permission_card(tool: &str, input: &str, has_always: bool) -> serde
     })
 }
 
-/// Task notifications are system-injected prompts wrapped in
-/// `<task-notification>...<task-id>...</task-notification>`. They are not
-/// user-authored input, so they must be treated as system messages and never
-/// echoed to IM. We match a leading opening tag as well as the id/closing tags
+/// Prompts Claude Code injects on its own behalf arrive through
+/// UserPromptSubmit exactly like typed ones, with no field marking their
+/// origin, so they have to be recognised by shape. Two forms exist in practice:
+/// a background-task completion `<task-notification>…<task-id>…</task-notification>`,
+/// and a sub-agent's reply to the main agent `<agent-message from="…">…</agent-message>`.
+/// Neither is user-authored, so neither may be echoed to IM as the user's
+/// message. We match a leading opening tag as well as the id/closing tags
 /// anywhere so a notification is still caught if the wrapper is preceded by
 /// whitespace or the opening tag was trimmed.
-fn is_task_notification(text: &str) -> bool {
+fn is_system_injected_prompt(text: &str) -> bool {
     let head = text.trim_start();
     head.starts_with("<task-notification>")
+        || head.starts_with("<agent-message")
         || text.contains("<task-id>")
         || text.contains("</task-notification>")
+        || text.contains("</agent-message>")
 }
 
-fn truncate_middle(text: &str, keep: usize) -> String {
+pub(crate) fn truncate_middle(text: &str, keep: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= keep * 2 {
         return text.to_string();
@@ -732,32 +741,55 @@ fn install_pi_extension() {
 }
 
 #[cfg(test)]
-mod task_notification_tests {
-    use super::is_task_notification;
+mod system_injected_prompt_tests {
+    use super::is_system_injected_prompt;
 
     #[test]
     fn detects_leading_opening_tag() {
-        assert!(is_task_notification("<task-notification>done</task-notification>"));
+        assert!(is_system_injected_prompt("<task-notification>done</task-notification>"));
     }
 
     #[test]
     fn detects_leading_tag_after_whitespace() {
-        assert!(is_task_notification("\n  <task-notification>done"));
+        assert!(is_system_injected_prompt("\n  <task-notification>done"));
     }
 
     #[test]
     fn detects_task_id_tag_anywhere() {
-        assert!(is_task_notification("prefix <task-id>abc</task-id> suffix"));
+        assert!(is_system_injected_prompt("prefix <task-id>abc</task-id> suffix"));
     }
 
     #[test]
     fn detects_closing_tag_anywhere() {
-        assert!(is_task_notification("... </task-notification>"));
+        assert!(is_system_injected_prompt("... </task-notification>"));
+    }
+
+    #[test]
+    fn detects_agent_message_with_attributes() {
+        // A sub-agent's reply to the main agent reaches UserPromptSubmit as a
+        // prompt with this shape (taken from the 2026-12-05 logs). It is not
+        // something the user typed, so it must never be echoed to IM.
+        assert!(is_system_injected_prompt(
+            "<agent-message from=\"a1194cc31d59fbec3\">\nRules slice ready\n</agent-message>"
+        ));
+    }
+
+    #[test]
+    fn detects_agent_message_after_whitespace() {
+        assert!(is_system_injected_prompt(
+            "\n\n<agent-message from=\"code-review\">done</agent-message>"
+        ));
+    }
+
+    #[test]
+    fn detects_agent_message_closing_tag_anywhere() {
+        assert!(is_system_injected_prompt("... </agent-message>"));
     }
 
     #[test]
     fn ignores_ordinary_prompt() {
-        assert!(!is_task_notification("please refactor the parser"));
-        assert!(!is_task_notification("mention <task> loosely without the tags"));
+        assert!(!is_system_injected_prompt("please refactor the parser"));
+        assert!(!is_system_injected_prompt("mention <task> loosely without the tags"));
+        assert!(!is_system_injected_prompt("explain the agent-message feature"));
     }
 }

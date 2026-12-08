@@ -11,10 +11,26 @@ use router::BindingStore;
 use store::MessageStore;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 static mut APP_START_TIME: Option<Instant> = None;
+
+/// Characters kept at each end of a final answer pushed to IM; the middle is
+/// omitted beyond `2 * FINAL_OUTPUT_KEEP_CHARS`.
+const FINAL_OUTPUT_KEEP_CHARS: usize = 200;
+
+/// How long an injected prompt stays eligible to be recognised as the source
+/// of a prompt event. The event normally arrives within half a second; the
+/// window only has to cover a prompt queued behind a turn that started between
+/// the busy check and the injection.
+const INJECTED_PROMPT_TTL: Duration = Duration::from_secs(60);
+
+/// A prompt this app injected into a session from IM.
+struct InjectedPrompt {
+    text: String,
+    at: Instant,
+}
 
 pub fn init_start_time() {
     unsafe { APP_START_TIME = Some(Instant::now()); }
@@ -35,6 +51,9 @@ pub struct Engine {
     pub messages: Arc<MessageStore>,
     pub permission_waiters: Option<PermissionWaiters>,
     pub last_binding_change: std::sync::Mutex<Option<String>>,
+    /// Prompts injected from IM, keyed by session, waiting to be recognised
+    /// when the agent reports them back.
+    injected_prompts: std::sync::Mutex<HashMap<String, InjectedPrompt>>,
     idle_sound: String,
     permission_sound: String,
     resource_dir: Option<String>,
@@ -51,6 +70,7 @@ impl Engine {
             messages: Arc::new(MessageStore::open(store_path)?),
             permission_waiters: None,
             last_binding_change: std::sync::Mutex::new(None),
+            injected_prompts: std::sync::Mutex::new(HashMap::new()),
             idle_sound,
             permission_sound,
             resource_dir,
@@ -125,6 +145,55 @@ impl Engine {
         }
     }
 
+    /// Forward a user prompt to IM, unless it is the echo of a prompt this app
+    /// injected from IM — the user already has that message in the chat.
+    pub async fn forward_user_prompt(&self, agent_id: &str, session_id: &str, text: &str) {
+        if self.is_echo_of_injected_prompt(session_id, text) {
+            return;
+        }
+        self.forward_to_platforms(agent_id, session_id, text).await;
+    }
+
+    /// Remember that `text` is being injected into `session_id` from IM, before
+    /// the agent sees it. The agent's prompt event carries no origin, so this
+    /// record is what lets [`Self::forward_user_prompt`] tell the echo of an
+    /// IM-injected prompt from one typed in the terminal.
+    pub fn remember_injected_prompt(&self, session_id: &str, text: &str) {
+        let mut map = self.injected_prompts.lock().unwrap();
+        map.retain(|_, injected| injected.at.elapsed() < INJECTED_PROMPT_TTL);
+        map.insert(session_id.to_string(), InjectedPrompt { text: text.to_string(), at: Instant::now() });
+    }
+
+    /// Drop the record for `session_id` when the injection itself failed: no
+    /// prompt event will come, and a later prompt with the same text is the
+    /// user's own.
+    pub fn forget_injected_prompt(&self, session_id: &str, text: &str) {
+        let mut map = self.injected_prompts.lock().unwrap();
+        if map.get(session_id).map(|injected| injected.text == text).unwrap_or(false) {
+            map.remove(session_id);
+        }
+    }
+
+    /// True when `prompt` is the agent reporting back a prompt this app
+    /// injected from IM. Consumes the record on a match.
+    fn is_echo_of_injected_prompt(&self, session_id: &str, prompt: &str) -> bool {
+        let mut map = self.injected_prompts.lock().unwrap();
+        let Some(injected) = map.get(session_id) else {
+            return false;
+        };
+        if injected.at.elapsed() >= INJECTED_PROMPT_TTL {
+            map.remove(session_id);
+            return false;
+        }
+        // `contains`, not equality: the terminal may prepend an unsubmitted
+        // draft, and Claude Code wraps a large paste in <pasted_content> tags.
+        if !prompt.contains(&injected.text) {
+            return false;
+        }
+        map.remove(session_id);
+        true
+    }
+
     /// Send a notice to every platform configured for `agent_id`, ignoring the
     /// live chat binding. Timeout notices exist so the user can see, in IM
     /// history, what got auto-approved while they were away — but the active
@@ -163,6 +232,21 @@ impl Engine {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Push a main agent's final answer to IM. The desktop history and `/full`
+    /// keep the full text; the pushed copy keeps only the head and tail of a
+    /// long answer so it stays readable in a chat. Muted chats get nothing.
+    pub async fn forward_final_output(&self, agent_id: &str, session_id: &str, text: &str) {
+        let now = chrono::Utc::now().timestamp();
+        self.messages.insert(session_id, "agent", text, now).ok();
+        self.bindings.store_last_output_for_session(agent_id, session_id, text);
+        if let Some(chat_id) = self.bindings.find_chat_for_session(agent_id, session_id) {
+            if !self.bindings.is_muted(&chat_id) {
+                let display_text = crate::truncate_middle(text, FINAL_OUTPUT_KEEP_CHARS);
+                self.forward_to_platforms(agent_id, session_id, &display_text).await;
             }
         }
     }
@@ -215,6 +299,9 @@ impl Engine {
                         }
                     };
                     self.messages.insert(&binding.session_id, &msg.platform, &text, timestamp).ok();
+                    // Recorded before the agent sees it: the prompt event can
+                    // arrive before inject_input returns (pi answers over HTTP).
+                    self.remember_injected_prompt(&binding.session_id, &text);
                     match self.agents.get(&binding.agent_id) {
                         Some(agent) => {
                             info!("Injecting to agent={} session={}", binding.agent_id, binding.session_id);
@@ -225,6 +312,7 @@ impl Engine {
                                     }
                                 }
                                 Err(e) => {
+                                    self.forget_injected_prompt(&binding.session_id, &text);
                                     warn!("Inject failed: {}", e);
                                     if let Some(platform) = self.platforms.get(&msg.platform) {
                                         let _ = platform.send_text(&msg.chat_id, &format!("Inject failed: {}", e)).await;
@@ -233,6 +321,7 @@ impl Engine {
                             }
                         }
                         None => {
+                            self.forget_injected_prompt(&binding.session_id, &text);
                             warn!("Inject: agent '{}' not found in registry", binding.agent_id);
                             if let Some(platform) = self.platforms.get(&msg.platform) {
                                 let _ = platform.send_text(&msg.chat_id, &format!("Agent '{}' not found", binding.agent_id)).await;
@@ -490,6 +579,289 @@ mod tests {
                 text
             );
             assert!(text.ends_with("timeout notice"), "notice text should end with the given body; got {:?}", text);
+        });
+    }
+
+    #[test]
+    fn forward_final_output_pushes_the_truncated_answer_and_keeps_the_full_text() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+            engine.register_agent(Arc::new(ClaudeCodeConnector::new("/tmp")));
+
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let platform = Arc::new(RecordingPlatform {
+                id: "feishu".to_string(),
+                sent: sent.clone(),
+            });
+            engine.register_platform(platform.clone());
+            engine.set_platform_chat_id("feishu", "chat-1");
+            engine.set_agent_platforms(HashMap::from([
+                ("claude-code".to_string(), vec!["feishu".to_string()]),
+            ]));
+            engine.bindings.bind("chat-1", "claude-code", "s-final");
+
+            let full = "x".repeat(900);
+            engine.forward_final_output("claude-code", "s-final", &full).await;
+
+            let calls = sent.lock().unwrap();
+            assert_eq!(calls.len(), 1, "the final answer must be pushed exactly once; got {:?}", calls);
+            let (chat_id, pushed) = &calls[0];
+            assert_eq!(chat_id, "chat-1");
+            assert!(pushed.contains("omitted 500 chars"), "the middle may be omitted: {}", pushed);
+            assert!(
+                !pushed.contains(&"x".repeat(201)),
+                "only the first and last 200 chars may survive: {}",
+                pushed
+            );
+            assert_eq!(
+                engine.bindings.get_last_output("chat-1").as_deref(),
+                Some(full.as_str()),
+                "/full must still get the untruncated text"
+            );
+            let stored = engine.messages.get_by_session("s-final", 10);
+            assert_eq!(stored.len(), 1, "the answer must be recorded once in the desktop history");
+            assert_eq!(stored[0].source, "agent");
+            assert_eq!(stored[0].text, full);
+        });
+    }
+
+    #[test]
+    fn forward_final_output_skips_a_muted_chat_but_still_remembers_the_answer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+                .expect("Engine::new failed");
+            engine.register_agent(Arc::new(ClaudeCodeConnector::new("/tmp")));
+
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let platform = Arc::new(RecordingPlatform {
+                id: "feishu".to_string(),
+                sent: sent.clone(),
+            });
+            engine.register_platform(platform.clone());
+            engine.set_platform_chat_id("feishu", "chat-1");
+            engine.set_agent_platforms(HashMap::from([
+                ("claude-code".to_string(), vec!["feishu".to_string()]),
+            ]));
+            engine.bindings.bind("chat-1", "claude-code", "s-final");
+            engine.bindings.set_muted("chat-1", true);
+
+            engine.forward_final_output("claude-code", "s-final", "done").await;
+
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "a muted chat must not receive the answer"
+            );
+            assert_eq!(
+                engine.bindings.get_last_output("chat-1").as_deref(),
+                Some("done"),
+                "/full must work while muted"
+            );
+        });
+    }
+
+    /// An `AgentConnector` that records what `/p` injected, so the IM → agent
+    /// path can be exercised without a terminal.
+    struct RecordingAgent {
+        id: String,
+        injected: Arc<StdMutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentConnector for RecordingAgent {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        async fn discover_sessions(&self) -> Vec<SessionInfo> {
+            vec![]
+        }
+        async fn inject_input(&self, _session_id: &str, text: &str) -> Result<(), String> {
+            self.injected.lock().unwrap().push(text.to_string());
+            if self.fail { Err("no tty".to_string()) } else { Ok(()) }
+        }
+        fn subscribe(&self, _sender: crate::agent::EventSender) {}
+    }
+
+    /// An engine with one claude-code session bound to `chat-1` on a recording
+    /// platform, plus a recording agent registered as `fake` for `/p` tests.
+    fn engine_with_recording_platform() -> (Engine, Arc<StdMutex<Vec<(String, String)>>>) {
+        let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+            .expect("Engine::new failed");
+        engine.register_agent(Arc::new(ClaudeCodeConnector::new("/tmp")));
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let platform = Arc::new(RecordingPlatform {
+            id: "feishu".to_string(),
+            sent: sent.clone(),
+        });
+        engine.register_platform(platform);
+        engine.set_platform_chat_id("feishu", "chat-1");
+        engine.set_agent_platforms(HashMap::from([
+            ("claude-code".to_string(), vec!["feishu".to_string()]),
+        ]));
+        engine.bindings.bind("chat-1", "claude-code", "s-prompt");
+        (engine, sent)
+    }
+
+    #[test]
+    fn forward_user_prompt_pushes_a_prompt_typed_in_the_terminal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, sent) = engine_with_recording_platform();
+
+            engine.forward_user_prompt("claude-code", "s-prompt", "typed by the user").await;
+
+            let calls = sent.lock().unwrap();
+            assert_eq!(calls.len(), 1, "a terminal prompt must still reach IM; got {:?}", calls);
+            assert!(calls[0].1.ends_with("typed by the user"), "got {:?}", calls[0].1);
+        });
+    }
+
+    #[test]
+    fn forward_user_prompt_skips_the_echo_of_an_im_injected_prompt() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, sent) = engine_with_recording_platform();
+            engine.remember_injected_prompt("s-prompt", "hello");
+
+            engine.forward_user_prompt("claude-code", "s-prompt", "hello").await;
+
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "the chat already holds the user's own /p message"
+            );
+            // Single use: the same text typed in the terminal afterwards is a
+            // new message and must be pushed.
+            engine.forward_user_prompt("claude-code", "s-prompt", "hello").await;
+            assert_eq!(sent.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn forward_user_prompt_skips_the_echo_behind_a_draft_or_paste_wrapper() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, sent) = engine_with_recording_platform();
+            engine.remember_injected_prompt("s-prompt", "hello");
+
+            // The terminal had an unsubmitted draft; Claude Code also wraps a
+            // large paste in <pasted_content> tags. Both still contain the
+            // injected text, and both are the echo.
+            engine.forward_user_prompt("claude-code", "s-prompt", "unsent draft hello").await;
+            assert!(sent.lock().unwrap().is_empty());
+
+            engine.remember_injected_prompt("s-prompt", "hello");
+            engine.forward_user_prompt(
+                "claude-code",
+                "s-prompt",
+                "\n\n<pasted_content id=\"1126\">\nhello\n</pasted_content id=\"1126\">",
+            ).await;
+            assert!(sent.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn forward_user_prompt_pushes_another_prompt_and_keeps_the_record() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, sent) = engine_with_recording_platform();
+            engine.remember_injected_prompt("s-prompt", "hello");
+
+            engine.forward_user_prompt("claude-code", "s-prompt", "something else").await;
+            assert_eq!(sent.lock().unwrap().len(), 1, "an unrelated prompt must be pushed");
+
+            engine.forward_user_prompt("claude-code", "s-prompt", "hello").await;
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                1,
+                "the echo must still be recognised after an unrelated prompt"
+            );
+        });
+    }
+
+    #[test]
+    fn forward_user_prompt_pushes_once_the_injected_record_expired() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, sent) = engine_with_recording_platform();
+            engine.remember_injected_prompt("s-prompt", "hello");
+            // Age the record past the window: a prompt arriving this late can
+            // no longer be attributed to the injection.
+            engine.injected_prompts.lock().unwrap().get_mut("s-prompt").unwrap().at =
+                Instant::now() - INJECTED_PROMPT_TTL;
+
+            engine.forward_user_prompt("claude-code", "s-prompt", "hello").await;
+
+            assert_eq!(sent.lock().unwrap().len(), 1);
+        });
+    }
+
+    /// An engine whose only agent is a `RecordingAgent` registered as `fake`.
+    fn engine_with_recording_agent(fail: bool) -> (Engine, Arc<StdMutex<Vec<String>>>, Arc<StdMutex<Vec<(String, String)>>>) {
+        let mut engine = Engine::new(":memory:", "idle".to_string(), "permission".to_string(), None)
+            .expect("Engine::new failed");
+        let injected = Arc::new(StdMutex::new(Vec::new()));
+        engine.register_agent(Arc::new(RecordingAgent {
+            id: "fake".to_string(),
+            injected: injected.clone(),
+            fail,
+        }));
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let platform = Arc::new(RecordingPlatform {
+            id: "feishu".to_string(),
+            sent: sent.clone(),
+        });
+        engine.register_platform(platform);
+        engine.set_platform_chat_id("feishu", "chat-1");
+        engine.bindings.bind("chat-1", "fake", "s-prompt");
+        (engine, injected, sent)
+    }
+
+    fn p_message(text: &str) -> IMMessage {
+        IMMessage {
+            chat_id: "chat-1".to_string(),
+            text: text.to_string(),
+            sender: "user".to_string(),
+            platform: "feishu".to_string(),
+            timestamp: 1,
+        }
+    }
+
+    #[test]
+    fn p_from_im_records_the_prompt_so_its_echo_is_skipped() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, injected, sent) = engine_with_recording_agent(false);
+
+            engine.handle_im_message(p_message("/p hello")).await;
+
+            assert_eq!(*injected.lock().unwrap(), vec!["hello".to_string()]);
+            sent.lock().unwrap().clear(); // drop the "已发送" receipt
+            engine.forward_user_prompt("fake", "s-prompt", "hello").await;
+            assert!(sent.lock().unwrap().is_empty(), "the /p echo must not be pushed");
+        });
+    }
+
+    #[test]
+    fn p_from_im_forgets_the_prompt_when_the_injection_fails() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (engine, injected, sent) = engine_with_recording_agent(true);
+
+            engine.handle_im_message(p_message("/p hello")).await;
+
+            assert_eq!(*injected.lock().unwrap(), vec!["hello".to_string()]);
+            sent.lock().unwrap().clear(); // drop the receipt and the failure notice
+            engine.forward_user_prompt("fake", "s-prompt", "hello").await;
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                1,
+                "a failed injection must not swallow a later prompt with the same text"
+            );
         });
     }
 }
